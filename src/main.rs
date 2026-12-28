@@ -21,13 +21,23 @@ slint::include_modules!();
 
 /// In the order of the list in ui/app.slint.
 const FORMATS: [&str; 6] = ["mp3", "m4a", "opus", "flac", "ogg", "wav"];
+/// spotDL bitrates, in the order of the list in ui/app.slint.
+const QUALITIES: [&str; 3] = ["128k", "96k", "auto"];
+/// Presets in engine/engine.py, in the order of the list in ui/app.slint.
+const NAMES: [&str; 5] =
+    ["artist-title", "title-artist", "title", "artist-folder", "artist-album-folder"];
 
 #[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
 struct Settings {
     folder: Option<PathBuf>,
     /// Where newer builds appear. Unset means the dist folder this app was built in.
     update_from: Option<PathBuf>,
     format: Option<String>,
+    quality: Option<String>,
+    name: Option<String>,
+    lyrics: bool,
+    overwrite: bool,
 }
 
 /// Set by scripts/build.ps1; 0 for a plain `cargo build`.
@@ -75,8 +85,42 @@ fn save_settings(settings: &Settings) -> std::io::Result<()> {
     std::fs::write(path, serde_json::to_string_pretty(settings)?)
 }
 
-fn format_index(format: Option<&str>) -> usize {
-    FORMATS.iter().position(|f| Some(*f) == format).unwrap_or(0)
+/// Where a remembered choice is in its list; the first entry if unknown.
+fn index_of(list: &[&str], value: Option<&str>) -> usize {
+    list.iter().position(|item| Some(*item) == value).unwrap_or(0)
+}
+
+fn pick(list: &[&'static str], index: i32) -> &'static str {
+    list.get(index.max(0) as usize).copied().unwrap_or(list[0])
+}
+
+fn engine_options(format: &str, quality: &str, name: &str, lyrics: bool, overwrite: bool) -> Vec<String> {
+    let mut options = vec![
+        format!("--format={format}"),
+        format!("--bitrate={quality}"),
+        format!("--name={name}"),
+    ];
+    if lyrics {
+        options.push("--lyrics".into());
+    }
+    if overwrite {
+        options.push("--overwrite".into());
+    }
+    options
+}
+
+/// Changes the settings file, showing a failure on both screens.
+fn remember(ui: &AppWindow, change: impl FnOnce(&mut Settings)) {
+    let mut settings = load_settings();
+    change(&mut settings);
+    match save_settings(&settings) {
+        Ok(()) => ui.set_settings_error("".into()),
+        Err(e) => {
+            let message = format!("Could not remember this setting: {e}");
+            ui.set_detail(message.as_str().into());
+            ui.set_settings_error(message.into());
+        }
+    }
 }
 
 fn default_folder() -> PathBuf {
@@ -97,6 +141,8 @@ fn app_dir() -> PathBuf {
 /// The list and the one job that may be running over it.
 struct App {
     folder: RefCell<PathBuf>,
+    /// The unfinished-songs folder of the latest job.
+    staging: RefCell<PathBuf>,
     job: Arc<Mutex<Job>>,
     control: RefCell<Arc<Mutex<Control>>>,
     worker: RefCell<Option<thread::JoinHandle<()>>>,
@@ -119,7 +165,18 @@ impl App {
             control,
             batches,
             folder: self.folder.borrow().clone(),
-            format: FORMATS[(ui.get_format_index().max(0) as usize).min(FORMATS.len() - 1)].into(),
+            staging: {
+                let staging = engine::new_staging(&self.folder.borrow());
+                *self.staging.borrow_mut() = staging.clone();
+                staging
+            },
+            options: engine_options(
+                pick(&FORMATS, ui.get_format_index()),
+                pick(&QUALITIES, ui.get_quality_index()),
+                pick(&NAMES, ui.get_name_index()),
+                ui.get_lyrics(),
+                ui.get_overwrite(),
+            ),
             engine: app_dir().join("engine").join("engine.exe"),
         };
         *self.worker.borrow_mut() = Some(thread::spawn(move || run.start()));
@@ -156,7 +213,7 @@ impl App {
             }
             thread::sleep(Duration::from_millis(50));
         }
-        engine::remove_staging(&self.folder.borrow());
+        engine::remove_staging(&self.staging.borrow());
     }
 }
 
@@ -165,12 +222,17 @@ fn main() -> Result<(), slint::PlatformError> {
     let settings = load_settings();
     let app = Rc::new(App {
         folder: RefCell::new(settings.folder.unwrap_or_else(default_folder)),
+        staging: RefCell::default(),
         job: Arc::default(),
         control: RefCell::default(),
         worker: RefCell::default(),
     });
     ui.set_folder(app.folder.borrow().display().to_string().into());
-    ui.set_format_index(format_index(settings.format.as_deref()) as i32);
+    ui.set_format_index(index_of(&FORMATS, settings.format.as_deref()) as i32);
+    ui.set_quality_index(index_of(&QUALITIES, settings.quality.as_deref()) as i32);
+    ui.set_name_index(index_of(&NAMES, settings.name.as_deref()) as i32);
+    ui.set_lyrics(settings.lyrics);
+    ui.set_overwrite(settings.overwrite);
     ui.set_songs(ModelRc::new(VecModel::<SongRow>::default()));
 
     ui.on_download({
@@ -221,11 +283,21 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_format_selected({
         let weak = ui.as_weak();
         move |format| {
-            let mut settings = load_settings();
-            settings.format = Some(format.into());
-            if let (Err(e), Some(ui)) = (save_settings(&settings), weak.upgrade()) {
-                ui.set_detail(format!("Could not remember this format: {e}").into());
-            }
+            let Some(ui) = weak.upgrade() else { return };
+            remember(&ui, |settings| settings.format = Some(format.into()));
+        }
+    });
+
+    ui.on_settings_changed({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            remember(&ui, |settings| {
+                settings.quality = Some(pick(&QUALITIES, ui.get_quality_index()).into());
+                settings.name = Some(pick(&NAMES, ui.get_name_index()).into());
+                settings.lyrics = ui.get_lyrics();
+                settings.overwrite = ui.get_overwrite();
+            });
         }
     });
 
@@ -237,14 +309,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             };
             *app.folder.borrow_mut() = picked.clone();
-            let mut settings = load_settings();
-            settings.folder = Some(picked.clone());
-            let saved = save_settings(&settings);
             if let Some(ui) = weak.upgrade() {
                 ui.set_folder(picked.display().to_string().into());
-                if let Err(e) = saved {
-                    ui.set_detail(format!("Could not remember this folder: {e}").into());
-                }
+                remember(&ui, |settings| settings.folder = Some(picked));
             }
         }
     });
@@ -302,11 +369,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remembered_format() {
-        assert_eq!(format_index(None), 0);
-        assert_eq!(format_index(Some("flac")), 3);
-        assert_eq!(format_index(Some("exe")), 0);
+    fn remembered_choices() {
+        assert_eq!(index_of(&FORMATS, None), 0);
+        assert_eq!(index_of(&FORMATS, Some("flac")), 3);
+        assert_eq!(index_of(&FORMATS, Some("exe")), 0);
+        assert_eq!(pick(&QUALITIES, 2), "auto");
+        assert_eq!(pick(&QUALITIES, -1), "128k");
+    }
+
+    #[test]
+    fn old_settings_still_load() {
         let old: Settings = serde_json::from_str(r#"{"folder":"C:\\m","update_from":null}"#).unwrap();
-        assert!(old.format.is_none() && old.folder.is_some());
+        assert!(old.folder.is_some() && old.format.is_none() && old.quality.is_none());
+        assert!(!old.lyrics && !old.overwrite);
+    }
+
+    #[test]
+    fn options_for_the_engine() {
+        assert_eq!(
+            engine_options("mp3", "128k", "artist-title", false, false),
+            ["--format=mp3", "--bitrate=128k", "--name=artist-title"]
+        );
+        let all = engine_options("m4a", "auto", "title", true, true);
+        assert_eq!(all[3..], ["--lyrics", "--overwrite"]);
     }
 }

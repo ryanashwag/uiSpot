@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use slint::{Image, Model, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
@@ -45,7 +45,9 @@ pub struct Run {
     /// The engine is started once per batch, one after the other.
     pub batches: Vec<Vec<String>>,
     pub folder: PathBuf,
-    pub format: String,
+    pub staging: PathBuf,
+    /// Format and settings, as engine arguments.
+    pub options: Vec<String>,
     pub engine: PathBuf,
 }
 
@@ -110,17 +112,18 @@ fn thumbnail(path: &Path) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     Some(SharedPixelBuffer::clone_from_slice(small.as_raw(), small.width(), small.height()))
 }
 
-/// Where one app instance builds songs before moving them into the folder.
-pub fn staging_dir(folder: &Path) -> PathBuf {
-    // No leading dot: spotDL strips it from folder names, and cleanup would miss.
-    folder.join(format!("uiSpot-unfinished-{}", std::process::id()))
+/// A new, uniquely named folder for one job's unfinished songs, so cleanup can
+/// never delete something that was already there.
+pub fn new_staging(folder: &Path) -> PathBuf {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_nanos());
+    // No leading dot: it would look like a hidden folder to other tools.
+    folder.join(format!("uiSpot-unfinished-{}-{stamp}", std::process::id()))
 }
 
 /// Removes half-built songs. A file can stay locked for a moment after its process is killed.
-pub fn remove_staging(folder: &Path) {
-    let staging = staging_dir(folder);
+pub fn remove_staging(staging: &Path) {
     for _ in 0..20 {
-        match std::fs::remove_dir_all(&staging) {
+        match std::fs::remove_dir_all(staging) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 thread::sleep(Duration::from_millis(100));
             }
@@ -165,7 +168,7 @@ impl Run {
 
     fn finish(&self, outcome: Outcome) {
         // Before the window allows another job to use the same staging folder.
-        remove_staging(&self.folder);
+        remove_staging(&self.staging);
         let changed = self.job.lock().unwrap().finish(&outcome);
 
         let job = self.job.lock().unwrap();
@@ -203,8 +206,8 @@ impl Run {
         command
             .args(queries.iter().map(|q| format!("--query={q}")))
             .arg(format!("--out={}", self.folder.display()))
-            .arg(format!("--staging={}", staging_dir(&self.folder).display()))
-            .arg(format!("--format={}", self.format))
+            .arg(format!("--staging={}", self.staging.display()))
+            .args(&self.options)
             .env("PYTHONUTF8", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

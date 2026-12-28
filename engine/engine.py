@@ -6,10 +6,12 @@ Each event line starts with "@@" so stray library output can be ignored.
 import argparse
 import asyncio
 import contextvars
+import copy
 import hashlib
 import json
 import os
 import queue
+import re
 import sys
 import tempfile
 import threading
@@ -24,6 +26,19 @@ _lock = threading.Lock()
 REFUSED = "The YouTube download failed. It may be refusing this connection for now; try Retry."
 # YouTube's refusals come and go, so a failed download is worth repeating.
 ATTEMPTS = 3
+
+# File name presets: (folder fields, file name template). Keys match src/main.rs.
+NAMES = {
+    "artist-title": ((), "{artists} - {title}"),
+    "title-artist": ((), "{title} - {artists}"),
+    "title": ((), "{title}"),
+    "artist-folder": (("artist",), "{title}"),
+    "artist-album-folder": (("album-artist", "album"), "{title}"),
+}
+# Only what is known to answer: Genius, AZLyrics and MusixMatch refuse requests.
+LYRICS_PROVIDERS = ["synced"]
+# Windows keeps these for devices, with any extension.
+RESERVED = re.compile(r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(COM|LPT)[0-9¹²³]) *(\..*)?", re.I)
 
 # The errors spotDL records while working on the current song.
 _song_errors = contextvars.ContextVar("song_errors", default=None)
@@ -140,6 +155,97 @@ class Covers:
             self.closed = True
 
 
+def safe_name(name: str) -> str:
+    """One path component that Windows will store exactly as written."""
+    name = "".join(char for char in name if ord(char) >= 32).strip().rstrip(". ")
+    return f"_{name}" if RESERVED.fullmatch(name) else name
+
+
+def folder_name(song, field: str) -> str:
+    """One folder of a preset, sanitized the way spotDL sanitizes file names."""
+    from spotdl.utils.formatter import create_file_name
+
+    song = copy.copy(song)
+    # Keeps folders short, and the whole path inside Windows' limits.
+    song.artists = [(song.artists[0] or "")[:80]]
+    song.album_artist = (song.album_artist or song.artists[0])[:80]
+    song.album_name = (song.album_name or "")[:80]
+    # The "_x" keeps spotDL from trimming the value as if it ended the name.
+    name = create_file_name(song=song, template=f"{{{field}}}_x.{{output-ext}}", file_extension="tmp").name
+    unknown = "Unknown album" if field == "album" else "Unknown artist"
+    return safe_name(name.removesuffix("_x.tmp")) or unknown
+
+
+def target_path(song, preset: str, out: Path, fmt: str, settings) -> Path:
+    """Where a finished song belongs, always inside `out`."""
+    from spotdl.utils.formatter import create_file_name, sanitize_string
+
+    fields, template = NAMES[preset]
+    try:
+        name = create_file_name(
+            song=song,
+            template=template + ".{output-ext}",
+            file_extension=fmt,
+            restrict=settings["restrict"],
+            file_name_length=settings["max_filename_length"],
+        ).name
+    except ValueError:  # spotDL gives up on extremely long names
+        name = f"{sanitize_string(song.name[:100])}.{fmt}"
+    name = safe_name(name)
+    # A title of only dots or symbols can leave nothing, not even the extension.
+    if not name.lower().endswith(f".{fmt}") or name.lower() == f".{fmt}":
+        name = f"Unknown title.{fmt}"
+    path = out.joinpath(*(folder_name(song, field) for field in fields), name)
+    if not Path(os.path.abspath(path)).is_relative_to(out):
+        raise ValueError(f"Unsafe file name: {path}")
+    return path
+
+
+def belongs_to_other_song(path: Path, song) -> bool:
+    """True if the file there is tagged as a different recording."""
+    from spotdl.utils.metadata import get_file_metadata
+
+    if not path.exists():
+        return False
+    try:
+        tags = get_file_metadata(path) or {}
+    except Exception as exc:  # unreadable or untagged: treat as this song
+        print(f"Could not read tags of {path}: {exc}", file=sys.stderr)
+        return False
+    url, isrc = tags.get("url"), tags.get("isrc")
+    if not url or url == song.url:
+        return False
+    return not (isrc and isrc == song.isrc)
+
+
+def keep_work_inside(staging: Path):
+    """Put spotDL's raw downloads in the job folder, so Cancel removes them too."""
+    import spotdl.download.downloader as downloader_module
+    import spotdl.providers.audio.base as provider_module
+
+    def temp_path():
+        raw = staging / "raw"
+        raw.mkdir(parents=True, exist_ok=True)
+        return raw
+
+    provider_module.get_temp_path = temp_path
+    downloader_module.get_temp_path = temp_path
+
+
+def limit_lyrics(downloader, seconds: float = 15):
+    """A lyrics site that keeps refusing must not hold up the download."""
+    original = downloader.search_lyrics
+
+    def search_lyrics(song):
+        found = []
+        worker = threading.Thread(target=lambda: found.append(original(song)), daemon=True)
+        worker.start()
+        worker.join(seconds)
+        return found[0] if found else None
+
+    downloader.search_lyrics = search_lyrics
+
+
 def look_up(queries: list[str]):
     """Returns (songs without repeats, [(query, message)] for failed lookups)."""
     from spotdl.utils.search import get_simple_songs, reinit_song
@@ -170,7 +276,17 @@ def look_up(queries: list[str]):
     return list(songs.values()), failures
 
 
-def download(queries: list[str], out_dir: str, staging: str, fmt: str, audio: list[str]) -> int:
+def download(
+    queries: list[str],
+    out_dir: str,
+    staging: str,
+    fmt: str,
+    audio: list[str],
+    bitrate: str = "128k",
+    preset: str = "artist-title",
+    lyrics: bool = False,
+    overwrite: bool = False,
+) -> int:
     # The bundled ffmpeg and deno must win over anything installed on the PC.
     os.environ["PATH"] = str(app_dir() / "tools") + os.pathsep + os.environ.get("PATH", "")
 
@@ -178,7 +294,7 @@ def download(queries: list[str], out_dir: str, staging: str, fmt: str, audio: li
 
     from spotdl.download.downloader import Downloader
     from spotdl.utils.config import SPOTIFY_OPTIONS
-    from spotdl.utils.formatter import create_file_name
+    from spotdl.utils.search import reinit_song
     from spotdl.utils.spotify import SpotifyClient
 
     SpotifyClient.init(**SPOTIFY_OPTIONS)
@@ -187,13 +303,22 @@ def download(queries: list[str], out_dir: str, staging: str, fmt: str, audio: li
     except Exception as exc:  # lookups still work, only slowly
         print(f"Could not speed up lookups: {exc}", file=sys.stderr)
 
+    out = Path(out_dir).resolve()
+    work = Path(staging).resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    # spotDL rewrites folder names in its output template (a leading dot is
+    # dropped), so give it a bare file name and work inside the job folder.
+    os.chdir(work)
+    keep_work_inside(work)
+
     downloader = Downloader(
         {
             # Songs are built here and moved out only once complete.
-            "output": str(Path(staging).resolve() / "{track-id}.{output-ext}"),
+            "output": "{track-id}.{output-ext}",
             "format": fmt,
             "audio_providers": audio,
-            "lyrics_providers": [],
+            "lyrics_providers": LYRICS_PROVIDERS if lyrics else [],
+            "bitrate": bitrate,
             # Also try YouTube's embedded player: it can still work when the
             # usual clients answer "Sign in to confirm you're not a bot".
             "yt_dlp_args": "--extractor-args youtube:player_client=default,web_embedded",
@@ -208,24 +333,25 @@ def download(queries: list[str], out_dir: str, staging: str, fmt: str, audio: li
         emit(type="error", text="Nothing found for that link or name.")
         return 1
 
-    out = Path(out_dir).resolve()
+    limit_lyrics(downloader)
+
     files = {}  # id -> final file
     taken = set()
     listing = []
-    for song in songs:
-        # Only the name is used, so it can never land outside the chosen folder.
-        name = create_file_name(
-            song=song,
-            template="{artists} - {title}.{output-ext}",
-            file_extension=fmt,
-            restrict=downloader.settings["restrict"],
-            file_name_length=downloader.settings["max_filename_length"],
-        ).name
-        path = out / name
+    for index, song in enumerate(songs):
+        # Album folders must be known now, and be the same on a retry.
+        if "album" in NAMES[preset][0] and not (song.album_name and song.album_artist):
+            try:
+                songs[index] = song = reinit_song(song)
+            except Exception as exc:
+                print(f"Could not complete album details: {exc}", file=sys.stderr)
+        path = target_path(song, preset, out, fmt, downloader.settings)
+        name = path.name
         number = 1
-        while os.path.normcase(path) in taken:  # two tracks with the same name
+        # Two tracks can share a name: in this list, or with one saved earlier.
+        while os.path.normcase(path) in taken or belongs_to_other_song(path, song):
             number += 1
-            path = out / f"{Path(name).stem} ({number}){Path(name).suffix}"
+            path = path.with_name(f"{Path(name).stem} ({number}){Path(name).suffix}")
         taken.add(os.path.normcase(path))
         files[song.url] = path
         listing.append(
@@ -277,7 +403,7 @@ def download(queries: list[str], out_dir: str, staging: str, fmt: str, audio: li
     async def pool_download(song):
         song_id = song.url
         final = files[song_id]
-        if final.exists():
+        if final.exists() and not overwrite:
             report(song_id, True, skipped=True)
             return song, final
         mine = []
@@ -295,12 +421,21 @@ def download(queries: list[str], out_dir: str, staging: str, fmt: str, audio: li
             if attempt < ATTEMPTS:
                 await asyncio.sleep(3 * attempt)
 
-        if result is None or not Path(result).exists():
+        if result is not None:
+            result = Path(result).resolve()
+        # Only ever move a file this job made.
+        if result is None or result.parent != work or not result.exists():
             report(song_id, False, error=friendly_error(mine[-1] if mine else ""))
             return done_song, None
         try:
-            # rename never replaces an existing file on Windows.
-            os.rename(result, final)
+            final.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            report(song_id, False, error=f"Could not create the folder: {exc.strerror}")
+            return done_song, None
+        try:
+            # replace swaps in one step, so the old file survives any earlier
+            # failure. rename never replaces an existing file on Windows.
+            (os.replace if overwrite else os.rename)(result, final)
             report(song_id, True, skipped=song_id in skipped)
         except FileExistsError:
             report(song_id, True, skipped=True)
@@ -332,6 +467,10 @@ def main() -> int:
         "--format", default="mp3", choices=["mp3", "m4a", "flac", "opus", "ogg", "wav"]
     )
     parser.add_argument("--audio", nargs="+", default=["youtube-music", "youtube"])
+    parser.add_argument("--bitrate", default="128k", choices=["128k", "96k", "auto"])
+    parser.add_argument("--name", default="artist-title", choices=list(NAMES))
+    parser.add_argument("--lyrics", action="store_true")
+    parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
     # Keep library chatter off the event stream, and never let an odd character
@@ -340,7 +479,17 @@ def main() -> int:
         sys.stderr.reconfigure(errors="replace")
     sys.stdout = sys.stderr
     try:
-        return download(args.query, args.out, args.staging, args.format, args.audio)
+        return download(
+            args.query,
+            args.out,
+            args.staging,
+            args.format,
+            args.audio,
+            args.bitrate,
+            args.name,
+            args.lyrics,
+            args.overwrite,
+        )
     except BaseException as exc:  # report everything to the window
         import traceback
 
