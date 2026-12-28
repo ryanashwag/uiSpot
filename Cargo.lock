@@ -4614,6 +4614,7 @@ name = "uispot"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "image",
  "rfd",
  "serde",
  "serde_json",

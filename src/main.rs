@@ -1,24 +1,33 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader};
-use std::os::windows::process::CommandExt;
+mod engine;
+mod job;
+
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use slint::{ModelRc, VecModel};
+
+use engine::{Control, Run};
+use job::Job;
 
 slint::include_modules!();
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// In the order of the list in ui/app.slint.
+const FORMATS: [&str; 6] = ["mp3", "m4a", "opus", "flac", "ogg", "wav"];
 
 #[derive(Serialize, Deserialize, Default)]
 struct Settings {
     folder: Option<PathBuf>,
     /// Where newer builds appear. Unset means the dist folder this app was built in.
     update_from: Option<PathBuf>,
+    format: Option<String>,
 }
 
 /// Set by scripts/build.ps1; 0 for a plain `cargo build`.
@@ -66,6 +75,10 @@ fn save_settings(settings: &Settings) -> std::io::Result<()> {
     std::fs::write(path, serde_json::to_string_pretty(settings)?)
 }
 
+fn format_index(format: Option<&str>) -> usize {
+    FORMATS.iter().position(|f| Some(*f) == format).unwrap_or(0)
+}
+
 fn default_folder() -> PathBuf {
     dirs::audio_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join("Music")))
@@ -81,140 +94,149 @@ fn app_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-enum Event {
-    Status { text: String },
-    Progress { name: String, percent: u32, status: String },
-    Done { ok: usize, failed: usize, errors: Vec<String> },
-    Error { text: String },
+/// The list and the one job that may be running over it.
+struct App {
+    folder: RefCell<PathBuf>,
+    job: Arc<Mutex<Job>>,
+    control: RefCell<Arc<Mutex<Control>>>,
+    worker: RefCell<Option<thread::JoinHandle<()>>>,
 }
 
-/// Runs the engine for one query, forwarding its events to the window.
-fn run_engine(ui: slint::Weak<AppWindow>, query: String, folder: PathBuf, pid: Arc<Mutex<Option<u32>>>) {
-    let update = |f: Box<dyn FnOnce(AppWindow) + Send>| {
-        let _ = ui.upgrade_in_event_loop(f);
-    };
-    let fail = |text: String| {
-        update(Box::new(move |ui| {
-            ui.set_status("Download failed".into());
-            ui.set_detail(text.into());
-            ui.set_busy(false);
-        }));
-    };
-
-    let child = Command::new(app_dir().join("engine").join("engine.exe"))
-        // "=" form so a query starting with "-" is not read as an option.
-        .arg(format!("--query={query}"))
-        .arg(format!("--out={}", folder.display()))
-        .env("PYTHONUTF8", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-    let mut child = match child {
-        Ok(child) => child,
-        Err(e) => return fail(format!("Could not start the download engine: {e}")),
-    };
-    *pid.lock().unwrap() = Some(child.id());
-
-    // Drain stderr so the engine never blocks, keeping the last lines for errors.
-    let stderr = child.stderr.take().expect("stderr is piped");
-    let tail = thread::spawn(move || {
-        let mut lines = VecDeque::new();
-        for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
-            lines.push_back(String::from_utf8_lossy(&line).trim().to_string());
-            if lines.len() > 4 {
-                lines.pop_front();
-            }
-        }
-        Vec::from(lines).join("\n")
-    });
-
-    let mut songs: HashMap<String, u32> = HashMap::new();
-    let mut total = 1usize;
-    let mut finished = false;
-    let stdout = child.stdout.take().expect("stdout is piped");
-    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-        let Some(json) = line.strip_prefix("@@") else { continue };
-        let Ok(event) = serde_json::from_str::<Event>(json) else { continue };
-        match event {
-            Event::Status { text } => {
-                // "Downloading N song(s)…" tells us how many to average over.
-                if let Some(n) = text.strip_prefix("Downloading ").and_then(|t| t.split(' ').next()) {
-                    total = n.parse().unwrap_or(1).max(1);
-                }
-                update(Box::new(move |ui| ui.set_status(text.into())));
-            }
-            Event::Progress { name, percent, status } => {
-                let detail = format!("{name}: {status}");
-                songs.insert(name, percent.min(100));
-                let overall = songs.values().sum::<u32>() as f32 / (total as f32 * 100.0);
-                update(Box::new(move |ui| {
-                    ui.set_progress(overall.min(1.0));
-                    ui.set_detail(detail.into());
-                }));
-            }
-            Event::Done { ok, failed, errors } => {
-                finished = true;
-                let status = if failed == 0 {
-                    format!("Done: {ok} song(s) saved")
-                } else {
-                    format!("Finished: {ok} saved, {failed} failed")
-                };
-                update(Box::new(move |ui| {
-                    ui.set_status(status.into());
-                    ui.set_detail(errors.join("\n").into());
-                    ui.set_busy(false);
-                }));
-            }
-            Event::Error { text } => {
-                finished = true;
-                fail(text);
-            }
-        }
+impl App {
+    fn start(&self, ui: &AppWindow, batches: Vec<Vec<String>>) {
+        let control = Arc::<Mutex<Control>>::default();
+        *self.control.borrow_mut() = control.clone();
+        ui.set_busy(true);
+        ui.set_cancelling(false);
+        ui.set_has_retryable(false);
+        ui.set_progress(0.0);
+        ui.set_summary("".into());
+        ui.set_status("Starting…".into());
+        ui.set_detail("".into());
+        let run = Run {
+            ui: ui.as_weak(),
+            job: self.job.clone(),
+            control,
+            batches,
+            folder: self.folder.borrow().clone(),
+            format: FORMATS[(ui.get_format_index().max(0) as usize).min(FORMATS.len() - 1)].into(),
+            engine: app_dir().join("engine").join("engine.exe"),
+        };
+        *self.worker.borrow_mut() = Some(thread::spawn(move || run.start()));
     }
 
-    let _ = child.wait();
-    *pid.lock().unwrap() = None;
-    let tail = tail.join().unwrap_or_default();
-    if !finished {
-        fail(format!("The download engine stopped unexpectedly.\n{tail}"));
+    /// Re-runs the failed or cancelled songs among `ids`, updating their rows.
+    fn retry(&self, ui: &AppWindow, ids: Vec<String>) {
+        if ui.get_busy() {
+            return;
+        }
+        let (queries, songs): (Vec<String>, Vec<_>) = {
+            let mut job = self.job.lock().unwrap();
+            let picked = job.start_retry(&ids);
+            picked.into_iter().map(|(i, id)| (id, (i, job.songs[i].clone()))).unzip()
+        };
+        if queries.is_empty() {
+            return;
+        }
+        engine::update_rows(ui, songs);
+        self.start(ui, job::batches(queries, 30_000));
+    }
+
+    /// On closing: stop a running download and remove what it left half-written.
+    fn shut_down(&self) {
+        let Some(worker) = self.worker.take() else { return };
+        if worker.is_finished() {
+            return;
+        }
+        self.control.borrow().lock().unwrap().cancel();
+        // The job cleans up after itself; do it here if it cannot finish in time.
+        for _ in 0..100 {
+            if worker.is_finished() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        engine::remove_staging(&self.folder.borrow());
     }
 }
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
-    let folder = Arc::new(Mutex::new(load_settings().folder.unwrap_or_else(default_folder)));
-    let pid: Arc<Mutex<Option<u32>>> = Arc::default();
-    ui.set_folder(folder.lock().unwrap().display().to_string().into());
+    let settings = load_settings();
+    let app = Rc::new(App {
+        folder: RefCell::new(settings.folder.unwrap_or_else(default_folder)),
+        job: Arc::default(),
+        control: RefCell::default(),
+        worker: RefCell::default(),
+    });
+    ui.set_folder(app.folder.borrow().display().to_string().into());
+    ui.set_format_index(format_index(settings.format.as_deref()) as i32);
+    ui.set_songs(ModelRc::new(VecModel::<SongRow>::default()));
 
     ui.on_download({
-        let (weak, folder, pid) = (ui.as_weak(), folder.clone(), pid.clone());
+        let (weak, app) = (ui.as_weak(), app.clone());
         move || {
             let Some(ui) = weak.upgrade() else { return };
             let query = ui.get_query().trim().to_string();
             if query.is_empty() || ui.get_busy() {
                 return;
             }
-            ui.set_busy(true);
-            ui.set_progress(0.0);
-            ui.set_status("Starting…".into());
-            ui.set_detail("".into());
-            let (weak, folder, pid) = (weak.clone(), folder.lock().unwrap().clone(), pid.clone());
-            thread::spawn(move || run_engine(weak, query, folder, pid));
+            // A new download replaces the list.
+            *app.job.lock().unwrap() = Job::default();
+            ui.set_songs(ModelRc::new(VecModel::<SongRow>::default()));
+            app.start(&ui, vec![vec![query]]);
+        }
+    });
+
+    ui.on_retry({
+        let (weak, app) = (ui.as_weak(), app.clone());
+        move |id| {
+            let Some(ui) = weak.upgrade() else { return };
+            app.retry(&ui, vec![id.into()]);
+        }
+    });
+
+    ui.on_retry_failed({
+        let (weak, app) = (ui.as_weak(), app.clone());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let ids = app.job.lock().unwrap().retryable_ids();
+            app.retry(&ui, ids);
+        }
+    });
+
+    ui.on_cancel({
+        let (weak, app) = (ui.as_weak(), app.clone());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_busy() {
+                return;
+            }
+            ui.set_cancelling(true);
+            ui.set_status("Cancelling…".into());
+            app.control.borrow().lock().unwrap().cancel();
+        }
+    });
+
+    ui.on_format_selected({
+        let weak = ui.as_weak();
+        move |format| {
+            let mut settings = load_settings();
+            settings.format = Some(format.into());
+            if let (Err(e), Some(ui)) = (save_settings(&settings), weak.upgrade()) {
+                ui.set_detail(format!("Could not remember this format: {e}").into());
+            }
         }
     });
 
     ui.on_choose_folder({
-        let (weak, folder) = (ui.as_weak(), folder.clone());
+        let (weak, app) = (ui.as_weak(), app.clone());
         move || {
-            let current = folder.lock().unwrap().clone();
+            let current = app.folder.borrow().clone();
             let Some(picked) = rfd::FileDialog::new().set_directory(&current).pick_folder() else {
                 return;
             };
-            *folder.lock().unwrap() = picked.clone();
+            *app.folder.borrow_mut() = picked.clone();
             let mut settings = load_settings();
             settings.folder = Some(picked.clone());
             let saved = save_settings(&settings);
@@ -228,9 +250,9 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.on_open_folder({
-        let folder = folder.clone();
+        let app = app.clone();
         move || {
-            let folder = folder.lock().unwrap().clone();
+            let folder = app.folder.borrow().clone();
             if std::fs::create_dir_all(&folder).is_ok() {
                 let _ = Command::new("explorer").arg(folder).spawn();
             }
@@ -271,13 +293,20 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.run()?;
-
-    // Closing the window stops a running download, including ffmpeg and deno.
-    if let Some(id) = *pid.lock().unwrap() {
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &id.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
+    app.shut_down();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remembered_format() {
+        assert_eq!(format_index(None), 0);
+        assert_eq!(format_index(Some("flac")), 3);
+        assert_eq!(format_index(Some("exe")), 0);
+        let old: Settings = serde_json::from_str(r#"{"folder":"C:\\m","update_from":null}"#).unwrap();
+        assert!(old.format.is_none() && old.folder.is_some());
+    }
 }
