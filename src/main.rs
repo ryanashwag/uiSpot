@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod engine;
+mod fix;
 mod job;
+mod playlists;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -15,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use slint::{ModelRc, VecModel};
 
 use engine::{Control, Run};
-use job::Job;
+use job::{Batch, Job};
 
 slint::include_modules!();
 
@@ -146,10 +148,13 @@ struct App {
     job: Arc<Mutex<Job>>,
     control: RefCell<Arc<Mutex<Control>>>,
     worker: RefCell<Option<thread::JoinHandle<()>>>,
+    search: fix::Search,
+    /// The song the Fix screen is about.
+    fixing: RefCell<String>,
 }
 
 impl App {
-    fn start(&self, ui: &AppWindow, batches: Vec<Vec<String>>) {
+    fn start(&self, ui: &AppWindow, batches: Vec<Batch>) {
         let control = Arc::<Mutex<Control>>::default();
         *self.control.borrow_mut() = control.clone();
         ui.set_busy(true);
@@ -175,7 +180,7 @@ impl App {
                 pick(&QUALITIES, ui.get_quality_index()),
                 pick(&NAMES, ui.get_name_index()),
                 ui.get_lyrics(),
-                ui.get_overwrite(),
+                ui.get_overwrite() && !self.job.lock().unwrap().add_only,
             ),
             engine: app_dir().join("engine").join("engine.exe"),
         };
@@ -187,20 +192,66 @@ impl App {
         if ui.get_busy() {
             return;
         }
-        let (queries, songs): (Vec<String>, Vec<_>) = {
+        let (batches, songs): (_, Vec<_>) = {
             let mut job = self.job.lock().unwrap();
-            let picked = job.start_retry(&ids);
-            picked.into_iter().map(|(i, id)| (id, (i, job.songs[i].clone()))).unzip()
+            let rows: Vec<usize> = job.start_retry(&ids).into_iter().map(|(i, _)| i).collect();
+            (job.plan(&rows), rows.iter().map(|&i| (i, job.songs[i].clone())).collect())
         };
-        if queries.is_empty() {
+        if songs.is_empty() {
             return;
         }
         engine::update_rows(ui, songs);
-        self.start(ui, job::batches(queries, 30_000));
+        self.start(ui, batches);
+    }
+
+    /// Opens the Fix screen for a finished song and searches for other audio.
+    fn open_fix(&self, ui: &AppWindow, id: String) {
+        if ui.get_busy() {
+            return;
+        }
+        let song = {
+            let job = self.job.lock().unwrap();
+            job.position(&id).map(|i| job.songs[i].clone())
+        };
+        let Some(song) = song.filter(job::Song::fixable) else { return };
+        ui.set_fix_title(song.title.as_str().into());
+        ui.set_fix_artists(song.artists.as_str().into());
+        ui.set_fix_length("".into());
+        ui.set_fix_link("".into());
+        ui.set_fix_link_error("".into());
+        ui.set_show_settings(false);
+        ui.set_show_fix(true);
+        *self.fixing.borrow_mut() = id.clone();
+        self.search.start(ui, app_dir().join("engine").join("engine.exe"), id);
+    }
+
+    fn close_fix(&self, ui: &AppWindow) {
+        self.search.cancel();
+        ui.set_show_fix(false);
+    }
+
+    /// Downloads the song on the Fix screen again, from `link`.
+    fn use_link(&self, ui: &AppWindow, link: &str) {
+        if ui.get_busy() {
+            return;
+        }
+        let link = match fix::clean_link(link) {
+            Ok(link) => link,
+            Err(e) => return ui.set_fix_link_error(e.into()),
+        };
+        self.close_fix(ui);
+        let (batches, songs) = {
+            let mut job = self.job.lock().unwrap();
+            let Some(i) = job.start_fix(&self.fixing.borrow(), link) else { return };
+            (job.plan(&[i]), vec![(i, job.songs[i].clone())])
+        };
+        engine::update_rows(ui, songs);
+        self.start(ui, batches);
     }
 
     /// On closing: stop a running download and remove what it left half-written.
     fn shut_down(&self) {
+        self.search.cancel();
         let Some(worker) = self.worker.take() else { return };
         if worker.is_finished() {
             return;
@@ -226,6 +277,8 @@ fn main() -> Result<(), slint::PlatformError> {
         job: Arc::default(),
         control: RefCell::default(),
         worker: RefCell::default(),
+        search: fix::Search::default(),
+        fixing: RefCell::default(),
     });
     ui.set_folder(app.folder.borrow().display().to_string().into());
     ui.set_format_index(index_of(&FORMATS, settings.format.as_deref()) as i32);
@@ -246,7 +299,7 @@ fn main() -> Result<(), slint::PlatformError> {
             // A new download replaces the list.
             *app.job.lock().unwrap() = Job::default();
             ui.set_songs(ModelRc::new(VecModel::<SongRow>::default()));
-            app.start(&ui, vec![vec![query]]);
+            app.start(&ui, vec![Batch { queries: vec![query], extra: Vec::new() }]);
         }
     });
 
@@ -255,6 +308,40 @@ fn main() -> Result<(), slint::PlatformError> {
         move |id| {
             let Some(ui) = weak.upgrade() else { return };
             app.retry(&ui, vec![id.into()]);
+        }
+    });
+
+    ui.on_fix({
+        let (weak, app) = (ui.as_weak(), app.clone());
+        move |id| {
+            let Some(ui) = weak.upgrade() else { return };
+            app.open_fix(&ui, id.into());
+        }
+    });
+
+    ui.on_fix_back({
+        let (weak, app) = (ui.as_weak(), app.clone());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            app.close_fix(&ui);
+        }
+    });
+
+    ui.on_fix_listen({
+        let weak = ui.as_weak();
+        move |link| {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Err(e) = fix::open_link(&link) {
+                ui.set_fix_link_error(e.into());
+            }
+        }
+    });
+
+    ui.on_fix_use({
+        let (weak, app) = (ui.as_weak(), app.clone());
+        move |link| {
+            let Some(ui) = weak.upgrade() else { return };
+            app.use_link(&ui, &link);
         }
     });
 
@@ -359,7 +446,10 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    let checker = playlists::setup(&ui, app.clone());
+
     ui.run()?;
+    checker.shut_down();
     app.shut_down();
     Ok(())
 }

@@ -1,0 +1,151 @@
+import { LineEdit, Button } from "std-widgets.slint";
+
+export struct PlaylistCard {
+    url: string,
+    name: string,
+    info: string,
+    has-new: bool,
+    checking: bool,
+    cover: image,
+    has-cover: bool,
+}
+
+export global PlaylistStore {
+    in-out property <bool> shown;
+    in-out property <string> link;
+    in property <[PlaylistCard]> cards;
+    in property <string> message;
+    in property <bool> checking;
+
+    callback add();
+    callback check-all();
+    callback sync-all();
+    callback sync(string);
+    callback remove(string);
+    callback opened();
+    callback job-ended();
+}
+
+component Card inherits Rectangle {
+    in property <PlaylistCard> card;
+    in property <bool> busy;
+
+    width: 160px;
+    height: 240px;
+
+    VerticalLayout {
+        spacing: 3px;
+
+        Rectangle {
+            width: 160px;
+            height: 160px;
+            background: #27272a;
+            clip: true;
+            if !root.card.has-cover: Text {
+                text: "♪";
+                color: #71717a;
+                font-size: 48px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            if root.card.has-cover: Image {
+                width: 100%;
+                height: 100%;
+                source: root.card.cover;
+                image-fit: cover;
+            }
+        }
+        Text { text: root.card.name; color: #f4f4f5; overflow: elide; }
+        Text {
+            text: root.card.info;
+            color: root.card.has-new ? #4ade80 : #a1a1aa;
+            font-size: 12px;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Button {
+                text: "Sync";
+                accessible-label: "Sync " + root.card.name;
+                enabled: !root.busy;
+                clicked => { PlaylistStore.sync(root.card.url); }
+            }
+            Button {
+                text: "Remove";
+                accessible-label: "Remove " + root.card.name;
+                clicked => { PlaylistStore.remove(root.card.url); }
+            }
+        }
+    }
+}
+
+export component PlaylistsScreen inherits VerticalLayout {
+    in property <bool> busy;
+
+    spacing: 10px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        LineEdit {
+            placeholder-text: "Paste a Spotify playlist or album link…";
+            text <=> PlaylistStore.link;
+            accepted => { PlaylistStore.add(); }
+        }
+        Button {
+            text: "Add";
+            primary: true;
+            enabled: PlaylistStore.link != "";
+            clicked => { PlaylistStore.add(); }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: PlaylistStore.message;
+            color: #a1a1aa;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        Button {
+            text: "Check all";
+            enabled: !PlaylistStore.checking && PlaylistStore.cards.length > 0;
+            clicked => { PlaylistStore.check-all(); }
+        }
+        Button {
+            text: "Sync all";
+            enabled: !root.busy && PlaylistStore.cards.length > 0;
+            clicked => { PlaylistStore.sync-all(); }
+        }
+    }
+
+    Rectangle { height: 1px; background: #27272a; }
+
+    area := Rectangle {
+        vertical-stretch: 1;
+        min-height: 68px;
+
+        property <length> gap: 14px;
+        property <int> columns: max(1, floor((self.width + self.gap) / (160px + self.gap)));
+
+        if PlaylistStore.cards.length == 0: Text {
+            text: "No playlists yet. Paste a link above and press Add.";
+            color: #71717a;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+
+        Flickable {
+            content-height: ceil(PlaylistStore.cards.length / area.columns) * (240px + area.gap);
+
+            for card[i] in PlaylistStore.cards: Card {
+                x: mod(i, area.columns) * (160px + area.gap);
+                y: floor(i / area.columns) * (240px + area.gap);
+                card: card;
+                busy: root.busy;
+            }
+        }
+    }
+}

@@ -11,18 +11,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use slint::{Image, Model, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
-use crate::job::{parse_line, Event, Job, Outcome, Song, State};
+use crate::job::{parse_line, Batch, Event, Job, Outcome, Song, State};
 use crate::{AppWindow, SongRow};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Twice the size a cover is drawn at, for high-DPI screens.
 const THUMB: u32 = 104;
 
 /// Shared between the window (Cancel, close) and the running job.
 #[derive(Default)]
 pub struct Control {
-    pid: Option<u32>,
-    cancelled: bool,
+    pub(crate) pid: Option<u32>,
+    pub(crate) cancelled: bool,
 }
 
 impl Control {
@@ -43,7 +43,7 @@ pub struct Run {
     pub job: Arc<Mutex<Job>>,
     pub control: Arc<Mutex<Control>>,
     /// The engine is started once per batch, one after the other.
-    pub batches: Vec<Vec<String>>,
+    pub batches: Vec<Batch>,
     pub folder: PathBuf,
     pub staging: PathBuf,
     /// Format and settings, as engine arguments.
@@ -60,7 +60,14 @@ fn row(song: &Song) -> SongRow {
         }
         State::Saved => ("Saved".into(), 1.0),
         State::Skipped => ("Already downloaded".into(), 1.0),
-        State::Failed(why) => (format!("Failed: {}", why.replace(['\r', '\n'], " ")), 0.0),
+        State::Failed(why) => {
+            let kept = if song.source.is_some() && song.file.is_some() {
+                " (old file kept)"
+            } else {
+                ""
+            };
+            (format!("Failed{kept}: {}", why.replace(['\r', '\n'], " ")), 0.0)
+        }
         State::Cancelled => ("Cancelled".into(), 0.0),
     };
     SongRow {
@@ -75,6 +82,7 @@ fn row(song: &Song) -> SongRow {
         progress,
         active: matches!(song.state, State::Active { .. }),
         can_retry: song.state.retryable(),
+        can_fix: song.fixable(),
         ..Default::default()
     }
 }
@@ -198,13 +206,14 @@ impl Run {
 
     fn run_batch(
         &self,
-        queries: &[String],
+        batch: &Batch,
         covers: &mut HashMap<PathBuf, SharedPixelBuffer<Rgba8Pixel>>,
     ) -> Outcome {
         let mut command = Command::new(&self.engine);
         // "=" form so a query starting with "-" is not read as an option.
         command
-            .args(queries.iter().map(|q| format!("--query={q}")))
+            .args(batch.queries.iter().map(|q| format!("--query={q}")))
+            .args(&batch.extra)
             .arg(format!("--out={}", self.folder.display()))
             .arg(format!("--staging={}", self.staging.display()))
             .args(&self.options)
@@ -286,9 +295,9 @@ impl Run {
                         self.show(&job, &[i]);
                     }
                 }
-                Event::Result { id, ok, skipped, error } => {
+                Event::Result { id, ok, skipped, error, path } => {
                     let mut job = self.job.lock().unwrap();
-                    if let Some(i) = job.result(&id, ok, skipped, error) {
+                    if let Some(i) = job.result(&id, ok, skipped, error, path) {
                         self.show(&job, &[i]);
                         if let State::Failed(why) = &job.songs[i].state {
                             let detail = format!("{}: {why}", job.songs[i].title);

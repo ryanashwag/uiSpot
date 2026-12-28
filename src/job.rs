@@ -20,6 +20,9 @@ pub enum Event {
         skipped: bool,
         #[serde(default)]
         error: String,
+        /// Where the song's file is, when `ok`.
+        #[serde(default)]
+        path: Option<PathBuf>,
     },
     Done {},
     Error { text: String },
@@ -62,6 +65,28 @@ pub struct Song {
     pub title: String,
     pub artists: String,
     pub state: State,
+    /// The file this song was last saved as.
+    pub file: Option<PathBuf>,
+    /// The audio link the user picked, so a retry uses it again.
+    pub source: Option<String>,
+}
+
+impl Song {
+    /// True if this is a finished Spotify track, whose audio can be changed.
+    pub fn fixable(&self) -> bool {
+        !self.state.unfinished()
+            && !self.artists.is_empty()
+            && self.id.starts_with("https://open.spotify.com/")
+            && self.id.contains("/track/")
+    }
+}
+
+/// One engine run.
+#[derive(PartialEq, Debug)]
+pub struct Batch {
+    pub queries: Vec<String>,
+    /// Arguments for this run only.
+    pub extra: Vec<String>,
 }
 
 /// How the engine run ended.
@@ -103,6 +128,8 @@ impl Counts {
 #[derive(Default)]
 pub struct Job {
     pub songs: Vec<Song>,
+    /// A playlist sync: never replace files, on the first run or any retry.
+    pub add_only: bool,
     index: HashMap<String, usize>,
     /// The songs the current run is responsible for.
     run: Vec<usize>,
@@ -131,6 +158,43 @@ impl Job {
         picked
     }
 
+    /// Resets one finished song to be downloaded again from `link`.
+    pub fn start_fix(&mut self, id: &str, link: String) -> Option<usize> {
+        let i = self.position(id)?;
+        let song = &mut self.songs[i];
+        if !song.fixable() {
+            return None;
+        }
+        song.source = Some(link);
+        song.state = State::Waiting;
+        self.run = vec![i];
+        Some(i)
+    }
+
+    /// The engine runs for these rows: songs with a picked link go one at a
+    /// time, the rest together.
+    pub fn plan(&self, rows: &[usize]) -> Vec<Batch> {
+        let mut plain = Vec::new();
+        let mut fixes = Vec::new();
+        for song in rows.iter().map(|&i| &self.songs[i]) {
+            let Some(link) = &song.source else {
+                plain.push(song.id.clone());
+                continue;
+            };
+            let mut extra = vec!["--fix".to_string()];
+            if let Some(file) = &song.file {
+                extra.push(format!("--replace={}", file.display()));
+            }
+            fixes.push(Batch { queries: vec![format!("{link}|{}", song.id)], extra });
+        }
+        let mut out: Vec<Batch> = batches(plain, 30_000)
+            .into_iter()
+            .map(|queries| Batch { queries, extra: Vec::new() })
+            .collect();
+        out.append(&mut fixes);
+        out
+    }
+
     pub fn retryable_ids(&self) -> Vec<String> {
         self.songs
             .iter()
@@ -150,17 +214,22 @@ impl Job {
                     self.index.insert(info.id.clone(), i);
                     self.run.push(i);
                     self.songs.push(Song {
-                        id: info.id,
+                        id: info.id.clone(),
                         title: String::new(),
                         artists: String::new(),
                         state: State::Waiting,
+                        file: None,
+                        source: None,
                     });
                     i
                 }
             };
             let song = &mut self.songs[i];
-            song.title = info.title;
-            song.artists = info.artists;
+            // A failed lookup only knows the link; keep the names already shown.
+            if song.title.is_empty() || info.title != info.id {
+                song.title = info.title;
+                song.artists = info.artists;
+            }
             rows.push(i);
         }
         rows
@@ -178,8 +247,18 @@ impl Job {
         Some(i)
     }
 
-    pub fn result(&mut self, id: &str, ok: bool, skipped: bool, error: String) -> Option<usize> {
+    pub fn result(
+        &mut self,
+        id: &str,
+        ok: bool,
+        skipped: bool,
+        error: String,
+        path: Option<PathBuf>,
+    ) -> Option<usize> {
         let i = self.position(id)?;
+        if let Some(path) = path.filter(|p| ok && !p.as_os_str().is_empty()) {
+            self.songs[i].file = Some(path);
+        }
         self.songs[i].state = match (ok, skipped) {
             (true, false) => State::Saved,
             (true, true) => State::Skipped,
@@ -289,7 +368,7 @@ mod tests {
     #[test]
     fn cancel_marks_only_unfinished_songs() {
         let mut job = job();
-        job.result("a", true, false, String::new());
+        job.result("a", true, false, String::new(), None);
         let rows = job.finish(&Outcome::Cancelled);
         assert_eq!(rows, [1, 2]);
         assert_eq!(job.songs[0].state, State::Saved);
@@ -299,8 +378,8 @@ mod tests {
     #[test]
     fn retry_reruns_only_failed_and_cancelled() {
         let mut job = job();
-        job.result("a", true, false, String::new());
-        job.result("b", false, false, "boom".into());
+        job.result("a", true, false, String::new(), None);
+        job.result("b", false, false, "boom".into(), None);
         job.finish(&Outcome::Cancelled);
         assert_eq!(job.retryable_ids(), ["b", "c"]);
 
@@ -321,12 +400,12 @@ mod tests {
         assert_eq!(job.overall(), 0.0);
         assert_eq!(job.progress("a", 50, "Downloading".into()), Some(0));
         assert_eq!(job.progress("a", 50, "Downloading".into()), None);
-        job.result("c", true, true, String::new());
+        job.result("c", true, true, String::new(), None);
         assert!((job.overall() - 0.5).abs() < 1e-6);
         // Late progress does not revive a finished song.
         assert_eq!(job.progress("c", 10, "x".into()), None);
-        job.result("a", true, false, String::new());
-        job.result("b", false, false, "no match".into());
+        job.result("a", true, false, String::new(), None);
+        job.result("b", false, false, "no match".into(), None);
         assert_eq!(job.counts().summary(), "1 saved, 1 already downloaded, 1 failed");
     }
 
@@ -337,5 +416,38 @@ mod tests {
         assert!(out.iter().all(|b| b.len() == 3 || b.len() == 1));
         assert_eq!(out.concat(), queries);
         assert!(batches(Vec::new(), 40).is_empty());
+    }
+
+    #[test]
+    fn fix_reruns_one_song_with_its_link_and_file() {
+        let id = "https://open.spotify.com/track/abc";
+        let mut job = Job::default();
+        job.add_songs(vec![info(id), info("b")]);
+        assert_eq!(job.start_fix(id, "L".into()), None, "still waiting");
+        job.result(id, true, false, String::new(), Some("C:/m/a.mp3".into()));
+        job.result("b", false, false, "no".into(), None);
+
+        assert_eq!(job.start_fix(id, "L".into()), Some(0));
+        assert_eq!(job.counts().total, 1);
+        let fix = Batch {
+            queries: vec![format!("L|{id}")],
+            extra: vec!["--fix".into(), "--replace=C:/m/a.mp3".into()],
+        };
+        assert_eq!(job.plan(&[0]), [fix]);
+
+        // A failed attempt keeps the file, and a retry uses the same link.
+        job.result(id, false, false, "refused".into(), Some(PathBuf::new()));
+        assert!(job.songs[0].file.is_some());
+        job.start_retry(&[id.into(), "b".into()]);
+        let plan = job.plan(&[0, 1]);
+        assert_eq!(plan[0], Batch { queries: vec!["b".into()], extra: Vec::new() });
+        assert_eq!(plan[1].queries, [format!("L|{id}")]);
+    }
+
+    #[test]
+    fn failed_lookup_keeps_the_names_shown() {
+        let mut job = job();
+        job.add_songs(vec![SongInfo { id: "a".into(), title: "a".into(), artists: String::new() }]);
+        assert_eq!((job.songs[0].title.as_str(), job.songs[0].artists.as_str()), ("A", "x"));
     }
 }

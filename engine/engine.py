@@ -218,6 +218,39 @@ def belongs_to_other_song(path: Path, song) -> bool:
     return not (isrc and isrc == song.isrc)
 
 
+def is_this_song(path: Path, song) -> bool:
+    """True only if the file's tags name this recording."""
+    from spotdl.utils.metadata import get_file_metadata
+
+    try:
+        tags = get_file_metadata(path) or {}
+    except Exception as exc:
+        print(f"Could not read tags of {path}: {exc}", file=sys.stderr)
+        return False
+    return tags.get("url") == song.url or bool(song.isrc and tags.get("isrc") == song.isrc)
+
+
+def same_file(a: Path, b: Path) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def fix_target(song, computed: Path, old: Path | None) -> Path:
+    """Where replacement audio goes: the song's own file, never another song's."""
+    if old is not None:
+        numbered = re.escape(os.path.normcase(computed.stem)) + r"( \(\d+\))?"
+        if (
+            same_file(old.parent, computed.parent)
+            and os.path.normcase(old.suffix) == os.path.normcase(computed.suffix)
+            and re.fullmatch(numbered, os.path.normcase(old.stem))
+        ):
+            return old
+    path, number = computed, 1
+    while path.exists() and not is_this_song(path, song):
+        number += 1
+        path = computed.with_name(f"{computed.stem} ({number}){computed.suffix}")
+    return path
+
+
 def keep_work_inside(staging: Path):
     """Put spotDL's raw downloads in the job folder, so Cancel removes them too."""
     import spotdl.download.downloader as downloader_module
@@ -253,16 +286,18 @@ def look_up(queries: list[str]):
     songs = {}
     failures = []
     for query in dict.fromkeys(queries):
+        # "audio link|Spotify link" picks the audio; the song is the second part.
+        wanted = query.rpartition("|")[2] if "|http" in query else query
         try:
             found = get_simple_songs([query])
         except Exception as exc:
             import traceback
 
             traceback.print_exc()
-            failures.append((query, "Could not look this up on Spotify."))
+            failures.append((wanted, "Could not look this up on Spotify."))
             continue
         if not found:
-            failures.append((query, "Nothing found for that link or name."))
+            failures.append((wanted, "Nothing found for that link or name."))
         for song in found:
             # The file name needs these; some list lookups may leave them out.
             if not (song.name and song.artists and song.url):
@@ -271,9 +306,129 @@ def look_up(queries: list[str]):
                 except Exception as exc:
                     print(f"Could not complete song details: {exc}", file=sys.stderr)
             if not (song.name and song.artists and song.url):
+                # A chosen link names one song, so losing it must be reported.
+                if "|http" in query:
+                    failures.append((wanted, "Could not look this up on Spotify."))
                 continue
             songs.setdefault(song.url, song)
     return list(songs.values()), failures
+
+
+def start_spotdl():
+    # The bundled ffmpeg and deno must win over anything installed on the PC.
+    os.environ["PATH"] = str(app_dir() / "tools") + os.pathsep + os.environ.get("PATH", "")
+
+    emit(type="status", text="Starting…")
+
+    from spotdl.utils.config import SPOTIFY_OPTIONS
+    from spotdl.utils.spotify import SpotifyClient
+
+    SpotifyClient.init(**SPOTIFY_OPTIONS)
+    try:
+        speed_up_lookups()
+    except Exception as exc:  # lookups still work, only slowly
+        print(f"Could not speed up lookups: {exc}", file=sys.stderr)
+
+
+def candidates(query: str, limit: int = 12) -> int:
+    """Lists other audio that could be the given song, best matches first."""
+    start_spotdl()
+
+    from spotdl.providers.audio import YouTube, YouTubeMusic
+    from spotdl.types.song import Song
+    from spotdl.utils.formatter import create_song_title
+    from spotdl.utils.matching import order_results
+
+    emit(type="status", text="Looking up the song…")
+    try:
+        song = Song.from_url(query)
+    except Exception:
+        import traceback
+
+        traceback.print_exc()
+        emit(type="error", text="Could not look this song up on Spotify.")
+        return 1
+    emit(type="song", title=song.name, artists=", ".join(song.artists), seconds=round(song.duration or 0))
+
+    emit(type="status", text="Searching for matches…")
+    term = create_song_title(song.name, song.artists).lower()
+    found = []
+    errors = []
+
+    def search(make, *terms):
+        try:
+            provider = make()
+            # Titles and lengths only: opening every video is slow and is what
+            # gets a connection refused.
+            provider.audio_handler.params["extract_flat"] = "in_playlist"
+            for text, options, keep in terms:
+                try:
+                    found.extend(provider.get_results(text, **options)[:keep])
+                except Exception as exc:
+                    errors.append(exc)
+                    print(f"Search failed: {exc}", file=sys.stderr)
+        except Exception as exc:
+            errors.append(exc)
+            print(f"Search failed: {exc}", file=sys.stderr)
+
+    songs_only, videos = YouTubeMusic.GET_RESULTS_OPTS
+    isrc = [(song.isrc, songs_only, 3)] if song.isrc else []
+    search(YouTubeMusic, *isrc, (term, songs_only, 6), (term, videos, 5))
+    search(YouTube, (term, {}, 5))
+
+    unique = {}
+    for result in found:
+        unique.setdefault(result.result_id, result)
+    if not unique and errors:
+        emit(type="error", text="The search failed. Check your connection and try again.")
+        return 1
+    results = list(unique.values())
+    try:
+        scores = order_results(results, song)
+    except Exception as exc:  # keep the search order
+        print(f"Could not rank the matches: {exc}", file=sys.stderr)
+        scores = {}
+    results.sort(key=lambda result: scores.get(result, -1), reverse=True)
+
+    emit(
+        type="candidates",
+        items=[
+            {
+                "url": result.url,
+                "title": result.name,
+                "by": ", ".join(result.artists) if result.artists else result.author,
+                "seconds": round(result.duration or 0),
+                "official": result.verified,
+            }
+            for result in results[:limit]
+        ],
+    )
+    return 0
+
+
+def place_songs(songs: list, preset: str, out: Path, fmt: str, settings) -> list[Path]:
+    """The file each song belongs in. May complete entries of `songs` in place."""
+    from spotdl.utils.search import reinit_song
+
+    paths = []
+    taken = set()
+    for index, song in enumerate(songs):
+        # Album folders must be known now, and be the same on a retry.
+        if "album" in NAMES[preset][0] and not (song.album_name and song.album_artist):
+            try:
+                songs[index] = song = reinit_song(song)
+            except Exception as exc:
+                print(f"Could not complete album details: {exc}", file=sys.stderr)
+        path = target_path(song, preset, out, fmt, settings)
+        name = path.name
+        number = 1
+        # Two tracks can share a name: in this list, or with one saved earlier.
+        while os.path.normcase(path) in taken or belongs_to_other_song(path, song):
+            number += 1
+            path = path.with_name(f"{Path(name).stem} ({number}){Path(name).suffix}")
+        taken.add(os.path.normcase(path))
+        paths.append(path)
+    return paths
 
 
 def download(
@@ -286,23 +441,16 @@ def download(
     preset: str = "artist-title",
     lyrics: bool = False,
     overwrite: bool = False,
+    fix: bool = False,
+    replace: str | None = None,
 ) -> int:
-    # The bundled ffmpeg and deno must win over anything installed on the PC.
-    os.environ["PATH"] = str(app_dir() / "tools") + os.pathsep + os.environ.get("PATH", "")
-
-    emit(type="status", text="Starting…")
+    start_spotdl()
 
     from spotdl.download.downloader import Downloader
-    from spotdl.utils.config import SPOTIFY_OPTIONS
-    from spotdl.utils.search import reinit_song
-    from spotdl.utils.spotify import SpotifyClient
 
-    SpotifyClient.init(**SPOTIFY_OPTIONS)
-    try:
-        speed_up_lookups()
-    except Exception as exc:  # lookups still work, only slowly
-        print(f"Could not speed up lookups: {exc}", file=sys.stderr)
-
+    # Fixing a song means replacing its file.
+    overwrite = overwrite or fix
+    old = Path(replace).resolve() if fix and replace else None
     out = Path(out_dir).resolve()
     work = Path(staging).resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -336,23 +484,15 @@ def download(
     limit_lyrics(downloader)
 
     files = {}  # id -> final file
-    taken = set()
     listing = []
-    for index, song in enumerate(songs):
-        # Album folders must be known now, and be the same on a retry.
-        if "album" in NAMES[preset][0] and not (song.album_name and song.album_artist):
-            try:
-                songs[index] = song = reinit_song(song)
-            except Exception as exc:
-                print(f"Could not complete album details: {exc}", file=sys.stderr)
-        path = target_path(song, preset, out, fmt, downloader.settings)
-        name = path.name
-        number = 1
-        # Two tracks can share a name: in this list, or with one saved earlier.
-        while os.path.normcase(path) in taken or belongs_to_other_song(path, song):
-            number += 1
-            path = path.with_name(f"{Path(name).stem} ({number}){Path(name).suffix}")
-        taken.add(os.path.normcase(path))
+    bases = place_songs(songs, preset, out, fmt, downloader.settings)
+    for song, path in zip(songs, bases):
+        if fix:
+            # The old file is only ours to touch if nothing else took its place.
+            if old is not None and not (old.is_file() and is_this_song(old, song)):
+                old = None
+            name = target_path(song, preset, out, fmt, downloader.settings).name
+            path = fix_target(song, path.with_name(name), old)
         files[song.url] = path
         listing.append(
             {"id": song.url, "title": song.name, "artists": ", ".join(song.artists)}
@@ -369,7 +509,8 @@ def download(
         if song_id in outcome:
             return
         outcome[song_id] = ok
-        emit(type="result", id=song_id, ok=ok, skipped=skipped, error=error)
+        path = str(files[song_id]) if ok else ""
+        emit(type="result", id=song_id, ok=ok, skipped=skipped, error=error, path=path)
 
     for query, message in failures:
         report(query, False, error=message)
@@ -425,7 +566,10 @@ def download(
             result = Path(result).resolve()
         # Only ever move a file this job made.
         if result is None or result.parent != work or not result.exists():
-            report(song_id, False, error=friendly_error(mine[-1] if mine else ""))
+            message = friendly_error(mine[-1] if mine else "")
+            if fix and message == REFUSED and "youtu" not in queries[0].split("|")[0]:
+                message = "The download from that link failed."
+            report(song_id, False, error=message)
             return done_song, None
         try:
             final.parent.mkdir(parents=True, exist_ok=True)
@@ -435,7 +579,31 @@ def download(
         try:
             # replace swaps in one step, so the old file survives any earlier
             # failure. rename never replaces an existing file on Windows.
-            (os.replace if overwrite else os.rename)(result, final)
+            if fix:
+                # A file may have appeared here during the download: replace
+                # only this song's own, otherwise take a free name.
+                while True:
+                    if final.exists() and is_this_song(final, song):
+                        os.replace(result, final)
+                        break
+                    try:
+                        os.rename(result, final)
+                        break
+                    except FileExistsError:
+                        final = fix_target(song, files[song_id], None)
+            else:
+                (os.replace if overwrite else os.rename)(result, final)
+            # Saved under another name or format now: drop the wrong audio.
+            if (
+                old is not None
+                and old.exists()
+                and not os.path.samefile(old, final)
+                and is_this_song(old, song)
+            ):
+                try:
+                    old.unlink()
+                except OSError as exc:
+                    print(f"Could not remove {old}: {exc}", file=sys.stderr)
             report(song_id, True, skipped=song_id in skipped)
         except FileExistsError:
             report(song_id, True, skipped=True)
@@ -461,8 +629,8 @@ def download(
 def main() -> int:
     parser = argparse.ArgumentParser(prog="engine")
     parser.add_argument("--query", action="append", required=True)
-    parser.add_argument("--out", required=True)
-    parser.add_argument("--staging", required=True)
+    parser.add_argument("--out")
+    parser.add_argument("--staging")
     parser.add_argument(
         "--format", default="mp3", choices=["mp3", "m4a", "flac", "opus", "ogg", "wav"]
     )
@@ -471,7 +639,15 @@ def main() -> int:
     parser.add_argument("--name", default="artist-title", choices=list(NAMES))
     parser.add_argument("--lyrics", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
+    # Matches for one Spotify track link, instead of downloading.
+    parser.add_argument("--candidates", action="store_true")
+    # The query is "audio link|Spotify link" and replaces that song's file.
+    parser.add_argument("--fix", action="store_true")
+    parser.add_argument("--replace", help="the file the song was saved as before")
+    parser.add_argument("--list-only", action="store_true")  # see playlists.py
     args = parser.parse_args()
+    if not args.candidates and not (args.out and args.staging):
+        parser.error("--out and --staging are required")
 
     # Keep library chatter off the event stream, and never let an odd character
     # in a song title crash it.
@@ -479,6 +655,13 @@ def main() -> int:
         sys.stderr.reconfigure(errors="replace")
     sys.stdout = sys.stderr
     try:
+        if args.candidates:
+            return candidates(args.query[0])
+        if args.list_only:
+            from playlists import list_playlist
+
+            engine = sys.modules[__name__]
+            return list_playlist(engine, args.query[0], args.out, args.format, args.name)
         return download(
             args.query,
             args.out,
@@ -489,6 +672,8 @@ def main() -> int:
             args.name,
             args.lyrics,
             args.overwrite,
+            args.fix,
+            args.replace,
         )
     except BaseException as exc:  # report everything to the window
         import traceback

@@ -1,4 +1,7 @@
 import { LineEdit, Button, ProgressIndicator, Palette, ComboBox, ListView, TextEdit, CheckBox } from "std-widgets.slint";
+import { PlaylistsScreen, PlaylistStore, PlaylistCard } from "playlists.slint";
+
+export { PlaylistStore, PlaylistCard }
 
 export struct SongRow {
     id: string,
@@ -9,8 +12,79 @@ export struct SongRow {
     progress: float,
     active: bool,
     can-retry: bool,
+    can-fix: bool,
     cover: image,
     has-cover: bool,
+}
+
+export struct Match {
+    url: string,
+    title: string,
+    by: string,
+    length: string,
+    difference: string,
+    // How far the length is off: 0 about the same, 1 a little, 2 a lot.
+    off: int,
+    official: bool,
+}
+
+component MatchItem inherits Rectangle {
+    in property <Match> match;
+
+    callback listen();
+    callback use();
+
+    height: 62px;
+
+    HorizontalLayout {
+        padding: 6px;
+        // Clear of the list's scroll bar.
+        padding-right: 16px;
+        spacing: 8px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            Text { text: root.match.title; color: #f4f4f5; overflow: elide; }
+            Text {
+                text: (root.match.official ? "✓ Official · " : "") + root.match.by;
+                color: root.match.official ? #4ade80 : #a1a1aa;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            width: 108px;
+            alignment: center;
+            spacing: 1px;
+            Text { text: root.match.length; color: #f4f4f5; horizontal-alignment: right; }
+            Text {
+                text: root.match.difference;
+                color: root.match.off == 2 ? #f87171 : root.match.off == 1 ? #fbbf24 : #a1a1aa;
+                font-size: 12px;
+                horizontal-alignment: right;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Listen";
+                accessible-label: "Listen to " + root.match.title;
+                clicked => { root.listen(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Use";
+                accessible-label: "Use " + root.match.title;
+                clicked => { root.use(); }
+            }
+        }
+    }
 }
 
 component SongItem inherits Rectangle {
@@ -19,6 +93,7 @@ component SongItem inherits Rectangle {
 
     callback retry();
     callback show-error();
+    callback fix();
 
     height: 68px;
     background: touch.has-hover && song.error != "" ? #1c1c1f : transparent;
@@ -67,6 +142,14 @@ component SongItem inherits Rectangle {
             alignment: center;
             Button { text: "Retry"; clicked => { root.retry(); } }
         }
+        if root.song.can-fix && !root.busy: VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Fix";
+                accessible-label: "Fix " + root.song.title;
+                clicked => { root.fix(); }
+            }
+        }
     }
 
     // Progress along the bottom edge while the song is being worked on.
@@ -112,6 +195,17 @@ export component AppWindow inherits Window {
     in-out property <bool> lyrics;
     in-out property <bool> overwrite;
     in property <string> settings-error;
+
+    in-out property <bool> show-fix;
+    in property <string> fix-title;
+    in property <string> fix-artists;
+    in property <string> fix-length;
+    // Progress while searching, or why there is nothing to show.
+    in property <string> fix-status;
+    in property <bool> fix-failed;
+    in property <[Match]> matches;
+    in-out property <string> fix-link;
+    in-out property <string> fix-link-error;
     // In the order of the file name list below.
     property <[string]> examples: [
         "Daft Punk - One More Time",
@@ -131,6 +225,12 @@ export component AppWindow inherits Window {
     callback choose-folder();
     callback open-folder();
     callback update();
+    callback fix(string);
+    callback fix-back();
+    callback fix-listen(string);
+    callback fix-use(string);
+
+    changed busy => { if (!root.busy) { PlaylistStore.job-ended(); } }
 
     init => { Palette.color-scheme = ColorScheme.dark; }
 
@@ -149,14 +249,26 @@ export component AppWindow inherits Window {
                 horizontal-stretch: 1;
             }
             Button {
+                text: PlaylistStore.shown ? "Back" : "Playlists";
+                clicked => {
+                    PlaylistStore.shown = !PlaylistStore.shown;
+                    root.show-settings = false;
+                    root.fix-back();
+                    if (PlaylistStore.shown) { PlaylistStore.opened(); }
+                }
+            }
+            Button {
                 text: root.show-settings ? "Back" : "Settings";
-                clicked => { root.show-settings = !root.show-settings; }
+                clicked => {
+                    root.show-settings = !root.show-settings;
+                    PlaylistStore.shown = false;
+                }
             }
             Button {
                 text: "Update";
                 enabled: !root.busy;
                 // The result is reported on the Home screen.
-                clicked => { root.show-settings = false; root.update(); }
+                clicked => { root.show-settings = false; PlaylistStore.shown = false; root.fix-back(); root.update(); }
             }
         }
 
@@ -165,7 +277,7 @@ export component AppWindow inherits Window {
             vertical-stretch: 1;
 
             VerticalLayout {
-                visible: !root.show-settings;
+                visible: !root.show-settings && !root.show-fix && !PlaylistStore.shown;
                 spacing: 10px;
 
                 HorizontalLayout {
@@ -173,7 +285,7 @@ export component AppWindow inherits Window {
                     LineEdit {
                         placeholder-text: "Paste a Spotify link, or type a song name…";
                         text <=> root.query;
-                        enabled: !root.busy && !root.show-settings;
+                        enabled: !root.busy && !root.show-settings && !root.show-fix && !PlaylistStore.shown;
                         accepted => { root.download(); }
                     }
                     Button {
@@ -252,6 +364,7 @@ export component AppWindow inherits Window {
                             song: song;
                             busy: root.busy;
                             retry => { root.retry(song.id); }
+                            fix => { root.fix(song.id); }
                             show-error => {
                                 if (song.error != "") {
                                     root.detail = song.title + ": " + song.error;
@@ -270,6 +383,80 @@ export component AppWindow inherits Window {
                     text: root.detail;
                 }
             }
+
+            if root.show-fix: VerticalLayout {
+                visible: !root.show-settings && !PlaylistStore.shown;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 1px;
+                        Text { text: "Fix: " + root.fix-title; color: #f4f4f5; font-weight: 700; overflow: elide; }
+                        Text {
+                            text: root.fix-artists + (root.fix-length == "" ? "" : " · " + root.fix-length);
+                            color: #a1a1aa;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button { text: "Back"; clicked => { root.fix-back(); } }
+                    }
+                }
+
+                Rectangle { height: 1px; background: #27272a; }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 62px;
+
+                    if root.matches.length == 0: Text {
+                        text: root.fix-status;
+                        color: root.fix-failed ? #f87171 : #71717a;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    ListView {
+                        for match in root.matches: MatchItem {
+                            match: match;
+                            listen => { root.fix-listen(match.url); }
+                            use => { root.fix-use(match.url); }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: #27272a; }
+
+                Text { text: "Or paste your own YouTube, YouTube Music or SoundCloud link"; color: #a1a1aa; font-size: 12px; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        placeholder-text: "https://…";
+                        accessible-label: "Your own link";
+                        text <=> root.fix-link;
+                        enabled: !root.show-settings;
+                        edited => { root.fix-link-error = ""; }
+                        accepted => { root.fix-use(root.fix-link); }
+                    }
+                    Button {
+                        text: "Use this link";
+                        enabled: root.fix-link != "";
+                        clicked => { root.fix-use(root.fix-link); }
+                    }
+                }
+                if root.fix-link-error != "": Text {
+                    text: root.fix-link-error;
+                    color: #f87171;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+
+            if PlaylistStore.shown: PlaylistsScreen { busy: root.busy; }
 
             if root.show-settings: VerticalLayout {
                 alignment: start;
