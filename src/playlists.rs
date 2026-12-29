@@ -61,6 +61,8 @@ struct Found {
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct ListSong {
+    /// Its Spotify link.
+    id: String,
     title: String,
     artists: String,
     /// Already in the save folder.
@@ -151,9 +153,9 @@ impl Checker {
         found.map(|p| p.songs.clone()).unwrap_or_default()
     }
 
-    /// The file of a saved song, by its place in the list.
-    pub fn file(&self, url: &str, index: usize) -> Option<PathBuf> {
-        let song = self.songs(url).into_iter().nth(index)?;
+    /// The file of a saved song. By its link: its place can change with a check.
+    pub fn file(&self, url: &str, id: &str) -> Option<PathBuf> {
+        let song = self.songs(url).into_iter().find(|s| s.id == id)?;
         (song.have && !song.path.as_os_str().is_empty()).then_some(song.path)
     }
 
@@ -163,15 +165,13 @@ impl Checker {
         let stale = {
             let state = self.0.lock().unwrap();
             state.checking.as_deref() != Some(url)
-                && state
-                    .library
-                    .playlists
-                    .iter()
-                    .any(|p| {
-                    // Lists checked by an older version have no file paths.
-                    let no_path = |s: &ListSong| s.have && s.path.as_os_str().is_empty();
+                && state.library.playlists.iter().any(|p| {
+                    // Lists checked by an older version lack links or file paths.
+                    let old = |s: &ListSong| {
+                        s.id.is_empty() || (s.have && s.path.as_os_str().is_empty())
+                    };
                     p.url == url
-                        && (p.songs.is_empty() || p.counted_with != key || p.songs.iter().any(no_path))
+                        && (p.songs.is_empty() || p.counted_with != key || p.songs.iter().any(old))
                 })
         };
         if stale {
@@ -212,7 +212,7 @@ impl Checker {
         }
         if urls.is_empty() {
             ui.update(|view| {
-                view.playlists.message =
+                view.detail =
                     "Press Check all first, so that the short link can be looked up.".into();
             });
             return false;

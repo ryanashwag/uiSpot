@@ -66,8 +66,12 @@ Type: files; Name: "{localappdata}\{#Name}\spotify-session.json"
 Type: files; Name: "{localappdata}\{#Name}\spotify-session.json.*.part"
 Type: files; Name: "{localappdata}\{#Name}\youtube.json"
 Type: dirifempty; Name: "{localappdata}\{#Name}"
-; What WebView2 keeps for the app; the name is the identifier in tauri.conf.json.
-Type: filesandordirs; Name: "{localappdata}\io.github.ryanashwag.uispot"
+#if Name == "uiSpot"
+; What WebView2 keeps for the app, in the one folder it makes itself. The name
+; before it is the identifier in tauri.conf.json.
+Type: filesandordirs; Name: "{localappdata}\io.github.ryanashwag.uispot\EBWebView"
+Type: dirifempty; Name: "{localappdata}\io.github.ryanashwag.uispot"
+#endif
 
 [Code]
 var
@@ -100,22 +104,26 @@ begin
 end;
 
 // True only for an install of 0.1.0 that has not been moved to an engine folder
-// per build. Only then is engine\ known to be the app's own.
+// per build. Only then is engine\ known to be the app's own. LegacyEngine is what
+// a move that could not be finished leaves, once the version is a newer one.
 function IsLegacyInstall: Boolean;
 var
   Version: String;
 begin
   Result := IsPreviousInstall
     and not RegValueExists(HKA, '{#Record}', 'EnginePerBuild')
-    and RegQueryStringValue(HKA, '{#Uninstall}', 'DisplayVersion', Version)
-    and (Version = '0.1.0');
+    and (RegValueExists(HKA, '{#Record}', 'LegacyEngine')
+      or (RegQueryStringValue(HKA, '{#Uninstall}', 'DisplayVersion', Version)
+        and (Version = '0.1.0')));
 end;
 
 // From here on, updates leave engine\ alone.
 procedure RecordEnginePerBuild;
 begin
   if not RegWriteDWordValue(HKA, '{#Record}', 'EnginePerBuild', 1) then
-    Log('Could not record the engine layout');
+    Log('Could not record the engine layout')
+  else
+    RegDeleteValue(HKA, '{#Record}', 'LegacyEngine');
 end;
 
 // Returns why the app could not work here, or nothing.
@@ -150,6 +158,9 @@ begin
   // Recorded now where there is nothing to move, so that no later stop can lose it.
   if (Result = '') and not Legacy then
     RecordEnginePerBuild;
+  // The version that tells is about to change, so note it for a later try.
+  if (Result = '') and Legacy then
+    RegWriteDWordValue(HKA, '{#Record}', 'LegacyEngine', 1);
 end;
 
 // Removes the engine in a folder, and the folder if nothing else is in it. The
@@ -221,6 +232,7 @@ begin
   if CurUninstallStep = usPostUninstall then
   begin
     RegDeleteValue(HKA, '{#Record}', 'EnginePerBuild');
+    RegDeleteValue(HKA, '{#Record}', 'LegacyEngine');
     RegDeleteKeyIfEmpty(HKA, '{#Record}');
   end;
 end;

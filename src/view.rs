@@ -1,7 +1,8 @@
 //! What the window shows. Rust owns it; the screens in ui/ only draw it.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -136,17 +137,38 @@ struct RowChange {
     row: SongRow,
 }
 
-/// A handle on the window, usable from any thread. Events are sent while the
+/// What the page is told.
+enum Event {
+    View(View),
+    Song(RowChange),
+    SongRemoved(usize),
+    SongsCleared,
+}
+
+/// A handle on the window, usable from any thread. Events are queued while the
 /// lock is held, so they arrive in the order the changes were made.
 #[derive(Clone)]
 pub struct Ui {
-    app: AppHandle,
+    events: mpsc::Sender<Event>,
     screen: Arc<Mutex<Screen>>,
 }
 
 impl Ui {
     pub fn new(app: AppHandle, view: View) -> Self {
-        Ui { app, screen: Arc::new(Mutex::new(Screen { view, songs: Vec::new() })) }
+        let (events, queue) = mpsc::channel();
+        // One thread sends them all: Tauri lets events sent from the window's own
+        // thread overtake those from others.
+        thread::spawn(move || {
+            for event in queue {
+                let _ = match event {
+                    Event::View(view) => app.emit("view", view),
+                    Event::Song(change) => app.emit("song", change),
+                    Event::SongRemoved(index) => app.emit("song-removed", index),
+                    Event::SongsCleared => app.emit("songs-cleared", ()),
+                };
+            }
+        });
+        Ui { events, screen: Arc::new(Mutex::new(Screen { view, songs: Vec::new() })) }
     }
 
     pub fn read<T>(&self, f: impl FnOnce(&View) -> T) -> T {
@@ -156,7 +178,7 @@ impl Ui {
     pub fn update<T>(&self, f: impl FnOnce(&mut View) -> T) -> T {
         let mut screen = self.screen.lock().unwrap();
         let out = f(&mut screen.view);
-        let _ = self.app.emit("view", &screen.view);
+        let _ = self.events.send(Event::View(screen.view.clone()));
         out
     }
 
@@ -168,15 +190,17 @@ impl Ui {
     pub fn clear_songs(&self) {
         let mut screen = self.screen.lock().unwrap();
         screen.songs.clear();
-        let _ = self.app.emit("songs-cleared", ());
+        let _ = self.events.send(Event::SongsCleared);
     }
 
     /// Takes rows out of the list. `rows` runs from the last to the first.
     pub fn remove_songs(&self, rows: &[usize]) {
         let mut screen = self.screen.lock().unwrap();
-        for &index in rows.iter().filter(|&&i| i < screen.songs.len()).collect::<Vec<_>>() {
-            screen.songs.remove(index);
-            let _ = self.app.emit("song-removed", index);
+        for &index in rows {
+            if index < screen.songs.len() {
+                screen.songs.remove(index);
+                let _ = self.events.send(Event::SongRemoved(index));
+            }
         }
     }
 
@@ -193,7 +217,7 @@ impl Ui {
                 }
                 None => screen.songs.push(new.clone()),
             }
-            let _ = self.app.emit("song", RowChange { index, row: new });
+            let _ = self.events.send(Event::Song(RowChange { index, row: new }));
         }
     }
 
@@ -202,7 +226,7 @@ impl Ui {
         if let Some(row) = screen.songs.get_mut(index) {
             row.cover = Some(path.display().to_string());
             let row = row.clone();
-            let _ = self.app.emit("song", RowChange { index, row });
+            let _ = self.events.send(Event::Song(RowChange { index, row }));
         }
     }
 }

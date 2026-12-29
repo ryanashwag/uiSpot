@@ -257,6 +257,8 @@ struct App {
     checker: playlists::Checker,
     /// The update the Install update button is about.
     offered: Mutex<Option<Offer>>,
+    /// Held while looking for an update.
+    updating: Mutex<()>,
 }
 
 impl App {
@@ -442,8 +444,8 @@ fn song_file(app: State<App>, ui: State<Ui>, id: String, show: bool) {
 }
 
 #[tauri::command]
-fn list_file(app: State<App>, ui: State<Ui>, url: String, index: usize, show: bool) {
-    open_file(&ui, app.checker.file(&url, index), show);
+fn list_file(app: State<App>, ui: State<Ui>, url: String, id: String, show: bool) {
+    open_file(&ui, app.checker.file(&url, &id), show);
 }
 
 #[tauri::command]
@@ -619,26 +621,35 @@ fn open_folder(ui: State<Ui>) {
 /// Reports on an update, next to its button.
 fn say_update(ui: &Ui, status: &str, detail: String) {
     ui.update(|view| {
-        view.update_status = status.into();
-        view.detail = detail;
+        // A running download reports in the same place.
+        if !view.busy {
+            view.update_status = status.into();
+            view.detail = detail;
+        }
     });
 }
 
 /// Turns the button into Install update. Nothing runs until it is pressed again.
 fn offer(app: &App, ui: &Ui, found: Offer, status: &str) {
     let (path, build) = (found.path.display(), found.build);
-    say_update(
-        ui,
-        status,
-        format!("Install update runs {path} (build {build}) and reopens uiSpot."),
-    );
-    ui.update(|view| view.update_ready = true);
+    let detail = format!("Install update runs {path} (build {build}) and reopens uiSpot.");
+    // Stored first, so that the button never shows without it.
     *app.offered.lock().unwrap() = Some(found);
+    ui.update(|view| {
+        // A download may have started while the installer was being checked.
+        if !view.busy {
+            view.update_status = status.into();
+            view.detail = detail;
+            view.update_ready = true;
+        }
+    });
 }
 
 /// Looks for a newer version, without installing it.
 #[tauri::command]
 async fn update(app: State<'_, App>, ui: State<'_, Ui>) -> Result<(), ()> {
+    // One check at a time; checking the installer takes a moment.
+    let Ok(_one) = app.updating.try_lock() else { return Ok(()) };
     if ui.read(|view| view.busy) {
         return Ok(());
     }
@@ -781,6 +792,7 @@ fn setup(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         finder: now_playing::Finder::default(),
         checker: playlists::Checker::load(),
         offered: Mutex::default(),
+        updating: Mutex::default(),
     });
     Ok(())
 }

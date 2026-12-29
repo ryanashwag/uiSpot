@@ -204,7 +204,7 @@ async function drawList(card) {
     row.append(number, what, end);
     if (song.have) {
       row.className = "saved";
-      const open = (show) => invoke("list_file", { url: card.url, index: i, show });
+      const open = (show) => invoke("list_file", { url: card.url, id: song.id, show });
       const play = button("", `Play ${song.title}`, () => open(false));
       play.className = "primary";
       play.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true">${ICONS.play}</svg> Play`;
