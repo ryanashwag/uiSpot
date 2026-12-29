@@ -3,6 +3,7 @@
 mod engine;
 mod fix;
 mod job;
+mod now_playing;
 mod playlists;
 mod zoom;
 
@@ -219,6 +220,13 @@ impl App {
         *self.worker.borrow_mut() = Some(thread::spawn(move || run.start()));
     }
 
+    /// A new download, which replaces the list.
+    fn download(&self, ui: &AppWindow, query: String) {
+        *self.job.lock().unwrap() = Job::default();
+        ui.set_songs(ModelRc::new(VecModel::<SongRow>::default()));
+        self.start(ui, vec![Batch { queries: vec![query], extra: Vec::new() }]);
+    }
+
     /// Re-runs the failed or cancelled songs among `ids`, updating their rows.
     fn retry(&self, ui: &AppWindow, ids: Vec<String>) {
         if ui.get_busy() {
@@ -346,10 +354,8 @@ fn main() -> Result<(), slint::PlatformError> {
             if query.is_empty() || ui.get_busy() {
                 return;
             }
-            // A new download replaces the list.
-            *app.job.lock().unwrap() = Job::default();
-            ui.set_songs(ModelRc::new(VecModel::<SongRow>::default()));
-            app.start(&ui, vec![Batch { queries: vec![query], extra: Vec::new() }]);
+            ui.global::<NowPlaying>().invoke_dismiss();
+            app.download(&ui, query);
         }
     });
 
@@ -503,11 +509,16 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let checker = playlists::setup(&ui, app.clone());
+    let finder = now_playing::setup(&ui, app_dir().join("engine").join("engine.exe"), {
+        let app = app.clone();
+        move |ui, link| app.download(ui, link)
+    });
 
     // Ends the program here rather than by way of the event loop, which could keep
     // running with its window gone after a download.
     let leave: Rc<dyn Fn()> = Rc::new(move || {
         checker.shut_down();
+        finder.cancel();
         app.shut_down();
         std::process::exit(0);
     });

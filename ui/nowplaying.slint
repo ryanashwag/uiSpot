@@ -1,0 +1,71 @@
+// The song found on Spotify, waiting to be confirmed before it is downloaded.
+import { Theme } from "theme.slint";
+import { AppButton, ButtonKind } from "widgets.slint";
+
+export global NowPlaying {
+    in-out property <bool> shown;
+    in property <string> heading;
+    in property <string> title;
+    in property <string> details;
+    // Progress, the question, or why there is nothing to download.
+    in property <string> status;
+    in property <bool> failed;
+    in property <bool> ready;
+
+    callback find();
+    callback confirm();
+    callback dismiss();
+}
+
+export component NowPlayingCard inherits Rectangle {
+    in property <bool> interactive;
+
+    background: Theme.surface;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text { text: NowPlaying.heading; color: Theme.muted; font-size: Theme.small; }
+            Text { text: NowPlaying.title; color: Theme.text; font-weight: 700; overflow: elide; }
+            if NowPlaying.details != "": Text {
+                text: NowPlaying.details;
+                color: Theme.muted;
+                font-size: Theme.detail;
+                overflow: elide;
+            }
+            Text {
+                text: NowPlaying.status;
+                color: NowPlaying.failed ? Theme.danger : Theme.faint;
+                font-size: Theme.small;
+                wrap: word-wrap;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: "Cancel";
+                accessible-label: "Cancel the Spotify song";
+                enabled: root.interactive;
+                clicked => { NowPlaying.dismiss(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            AppButton {
+                min-width: 104px;
+                text: "Download it";
+                kind: ButtonKind.primary;
+                enabled: root.interactive && NowPlaying.ready;
+                clicked => { NowPlaying.confirm(); }
+            }
+        }
+    }
+}

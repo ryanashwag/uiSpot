@@ -4,8 +4,9 @@ import { AppButton, ButtonKind, Cover, Dropdown, Input, ProgressBar } from "widg
 import { PlaylistsScreen, PlaylistStore, PlaylistCard } from "playlists.slint";
 import { SettingsScreen } from "settings.slint";
 import { FixScreen, Match } from "fix.slint";
+import { NowPlaying, NowPlayingCard } from "nowplaying.slint";
 
-export { PlaylistStore, PlaylistCard, Match }
+export { PlaylistStore, PlaylistCard, Match, NowPlaying }
 
 export struct SongRow {
     id: string,
@@ -239,8 +240,10 @@ export component AppWindow inherits Window {
             root.show-settings = false;
         } else if (PlaylistStore.shown) {
             PlaylistStore.shown = false;
-        } else {
+        } else if (root.show-fix) {
             root.fix-back();
+        } else {
+            NowPlaying.dismiss();
         }
     }
 
@@ -259,7 +262,7 @@ export component AppWindow inherits Window {
         height: 100%;
         focus-on-click: false;
         key-pressed(event) => {
-            if (event.text == Key.Escape && !root.on-list) {
+            if (event.text == Key.Escape && (!root.on-list || NowPlaying.shown)) {
                 root.go-back();
                 return accept;
             }
@@ -333,6 +336,17 @@ export component AppWindow inherits Window {
                                 enabled: !root.busy && root.query != "" && root.on-list;
                                 clicked => { root.download(); }
                             }
+                            AppButton {
+                                height: Theme.control-large;
+                                text: "From Spotify";
+                                accessible-label: "Download from Spotify";
+                                enabled: !root.busy && root.on-list;
+                                clicked => { NowPlaying.find(); }
+                            }
+                        }
+
+                        if NowPlaying.shown: NowPlayingCard {
+                            interactive: root.on-list && !root.busy;
                         }
 
                         options := HorizontalLayout {
