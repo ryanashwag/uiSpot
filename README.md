@@ -2,6 +2,8 @@
 
 A small Windows app for [spotDL](https://github.com/spotdl/spotify-downloader). Paste Spotify links or type a song name, press **Download**, and the songs are saved to your music folder with their tags and cover art. Or let uiSpot find the song Spotify is playing.
 
+![Pasting six Spotify links into uiSpot and pressing Download: each song appears with its cover and is saved](docs/download.gif)
+
 The installer carries everything the app needs (spotDL, Python, FFmpeg and Deno), so there is nothing else to set up.
 
 ## Download
@@ -18,6 +20,18 @@ Each release lists the installer's SHA-256 if you want to check the file.
 To move to a newer version, download its installer and run it; your settings and playlists are kept. **Get updates** in the app opens the download page.
 
 Each time it opens, uiSpot asks GitHub what the newest version is, and shows a note if yours is older. **Get it** opens the download page; nothing is downloaded or installed by itself. The question carries nothing about you: only that uiSpot is asking. To stop it, turn off **Tell me about new versions** in Settings. A build with its own [update folder](#updating-your-own-build) never asks.
+
+## A quick look
+
+**Search by name** and pick the right song:
+
+![Typing a name, choosing a song from the ones found, and downloading it](docs/search.gif)
+
+**Open a playlist** and download only the songs you want:
+
+![Opening an imported playlist and pressing Download next to three songs, which are saved one after another](docs/playlist.gif)
+
+Waiting for downloads is sped up in these clips. The music shown is by Scott Buckley, released under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [www.scottbuckley.com.au](https://www.scottbuckley.com.au)
 
 ## Features
 
@@ -64,6 +78,8 @@ uiSpot can't open a private playlist or your Liked Songs by link. [Exportify](ht
 1. In uiSpot, open **Playlists**, press **Import**, then **Open Exportify**.
 2. On Exportify, sign in to Spotify and export one playlist, or all of them. You sign in there, never in uiSpot.
 3. Back in uiSpot, press **Choose file…** and pick the `.csv` or `.zip` it saved, or drop the file on the window. For a `.zip`, tick the playlists you want.
+
+![Dropping an Exportify file on uiSpot, choosing which playlists to add, and seeing them with the others](docs/import.gif)
 
 The list then sits with your other playlists, and nothing is downloaded until you ask. It does not change when the playlist changes in Spotify: export it and import it again, and the same list is updated. Removing it keeps the songs you downloaded.
 
