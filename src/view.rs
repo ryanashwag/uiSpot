@@ -1,0 +1,215 @@
+//! What the window shows. Rust owns it; the screens in ui/ only draw it.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+
+use crate::job::{Song, State};
+
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SongRow {
+    pub id: String,
+    pub title: String,
+    pub artists: String,
+    pub status: String,
+    pub error: String,
+    pub progress: f32,
+    pub active: bool,
+    pub can_retry: bool,
+    pub can_fix: bool,
+    /// There is a file to play.
+    pub has_file: bool,
+    /// The picture file, if the engine has saved one.
+    pub cover: Option<String>,
+}
+
+/// Other audio found for a song.
+#[derive(Serialize, Clone)]
+pub struct Match {
+    pub url: String,
+    pub title: String,
+    pub by: String,
+    pub length: String,
+    pub difference: String,
+    /// How far the length is off: 0 about the same, 1 a little, 2 a lot.
+    pub off: u8,
+    pub official: bool,
+}
+
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Fix {
+    pub open: bool,
+    pub title: String,
+    pub artists: String,
+    pub length: String,
+    /// Progress while searching, or why there is nothing to show.
+    pub status: String,
+    pub failed: bool,
+    pub matches: Vec<Match>,
+    pub link_error: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Card {
+    pub url: String,
+    pub name: String,
+    pub info: String,
+    pub has_new: bool,
+    pub checking: bool,
+    pub cover: Option<String>,
+    /// Changes when the picture file is replaced.
+    pub version: u64,
+}
+
+#[derive(Serialize, Clone, Default)]
+pub struct Playlists {
+    pub cards: Vec<Card>,
+    pub message: String,
+    pub checking: bool,
+}
+
+/// Everything except the song list, which is sent a row at a time.
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct View {
+    pub folder: String,
+    pub format: String,
+    pub quality: String,
+    pub name: String,
+    pub lyrics: bool,
+    pub overwrite: bool,
+    pub theme: String,
+    pub scale: u32,
+    pub status: String,
+    pub summary: String,
+    pub detail: String,
+    pub progress: f32,
+    pub busy: bool,
+    pub cancelling: bool,
+    pub has_retryable: bool,
+    pub settings_error: String,
+    pub fix: Fix,
+    pub playlists: Playlists,
+}
+
+#[derive(Default)]
+struct Screen {
+    view: View,
+    songs: Vec<SongRow>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct Snapshot {
+    view: View,
+    songs: Vec<SongRow>,
+}
+
+#[derive(Serialize, Clone)]
+struct RowChange {
+    index: usize,
+    row: SongRow,
+}
+
+/// A handle on the window, usable from any thread. Events are sent while the
+/// lock is held, so they arrive in the order the changes were made.
+#[derive(Clone)]
+pub struct Ui {
+    app: AppHandle,
+    screen: Arc<Mutex<Screen>>,
+}
+
+impl Ui {
+    pub fn new(app: AppHandle, view: View) -> Self {
+        Ui { app, screen: Arc::new(Mutex::new(Screen { view, songs: Vec::new() })) }
+    }
+
+    pub fn read<T>(&self, f: impl FnOnce(&View) -> T) -> T {
+        f(&self.screen.lock().unwrap().view)
+    }
+
+    pub fn update<T>(&self, f: impl FnOnce(&mut View) -> T) -> T {
+        let mut screen = self.screen.lock().unwrap();
+        let out = f(&mut screen.view);
+        let _ = self.app.emit("view", &screen.view);
+        out
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let screen = self.screen.lock().unwrap();
+        Snapshot { view: screen.view.clone(), songs: screen.songs.clone() }
+    }
+
+    pub fn clear_songs(&self) {
+        let mut screen = self.screen.lock().unwrap();
+        screen.songs.clear();
+        let _ = self.app.emit("songs-cleared", ());
+    }
+
+    /// Writes songs into the list, appending new ones.
+    pub fn update_songs(&self, songs: Vec<(usize, Song)>) {
+        let mut screen = self.screen.lock().unwrap();
+        for (i, song) in songs {
+            let mut new = row(&song);
+            let index = i.min(screen.songs.len());
+            match screen.songs.get_mut(index) {
+                Some(old) => {
+                    new.cover = old.cover.take();
+                    *old = new.clone();
+                }
+                None => screen.songs.push(new.clone()),
+            }
+            let _ = self.app.emit("song", RowChange { index, row: new });
+        }
+    }
+
+    pub fn set_cover(&self, index: usize, path: &Path) {
+        let mut screen = self.screen.lock().unwrap();
+        if let Some(row) = screen.songs.get_mut(index) {
+            row.cover = Some(path.display().to_string());
+            let row = row.clone();
+            let _ = self.app.emit("song", RowChange { index, row });
+        }
+    }
+}
+
+/// The cover is left empty; `update_songs` keeps the one already shown.
+fn row(song: &Song) -> SongRow {
+    let (status, progress) = match &song.state {
+        State::Waiting => ("Waiting".to_string(), 0.0),
+        State::Active { percent, status } => {
+            (format!("{status} · {percent}%"), f32::from(*percent) / 100.0)
+        }
+        State::Saved => ("Saved".into(), 1.0),
+        State::Skipped => ("Already downloaded".into(), 1.0),
+        State::Failed(why) => {
+            let kept = if song.source.is_some() && song.file.is_some() {
+                " (old file kept)"
+            } else {
+                ""
+            };
+            (format!("Failed{kept}: {}", why.replace(['\r', '\n'], " ")), 0.0)
+        }
+        State::Cancelled => ("Cancelled".into(), 0.0),
+    };
+    SongRow {
+        id: song.id.clone(),
+        title: song.label(),
+        artists: song.artists.clone(),
+        status,
+        error: match &song.state {
+            State::Failed(why) => why.clone(),
+            _ => String::new(),
+        },
+        progress,
+        active: matches!(song.state, State::Active { .. }),
+        can_retry: song.state.retryable(),
+        can_fix: song.fixable(),
+        has_file: song.file.is_some(),
+        cover: None,
+    }
+}

@@ -20,6 +20,7 @@ To move to a newer version, download its installer and run it.
 - **Playlists:** save playlists and albums, check them for new songs and sync them
 - Formats: mp3, m4a, opus, flac, ogg and wav
 - Choose the save folder, quality and file name style, and add lyrics
+- Light and dark mode, or match Windows
 - Interface size from 100% to 200%
 
 ## How it gets the music
@@ -43,13 +44,21 @@ To build the installer yourself, you need:
 - [Python](https://www.python.org) on your `PATH` (built with 3.13)
 - [Inno Setup 6](https://jrsoftware.org/isinfo.php)
 
+Windows 11 already has [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/), which draws the window; the installer adds it where it is missing.
+
 Then run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 ```
 
-The script creates a Python environment, downloads FFmpeg and Deno and checks their checksums, packages the download engine, builds the app and writes `dist\uiSpot-Setup.exe`. The first run takes a while.
+The script creates a Python environment, downloads FFmpeg and Deno and checks their checksums or signatures, packages the download engine, builds the app and writes `dist\uiSpot-Setup.exe`. The first run takes a while.
+
+## Trying a change
+
+Run the full build once. After that, double-click `try.cmd`: it rebuilds only the app and opens it from `dist\uiSpot`, without installing anything. That copy uses the same settings and playlists as an installed uiSpot.
+
+If you changed something in `engine/`, run the full build instead.
 
 ## Updating your own build
 
@@ -68,7 +77,7 @@ Keep the other entries already in the file. After that, run the build script and
 | Folder | Contents |
 | --- | --- |
 | `src/` | The app, in Rust |
-| `ui/` | The screens, in [Slint](https://slint.dev) |
+| `ui/` | The screens, in HTML, CSS and JavaScript |
 | `engine/` | The Python program that drives spotDL |
 | `installer/` | The Inno Setup script |
 | `scripts/` | The build script |
@@ -89,8 +98,8 @@ uiSpot exists thanks to:
 | [Mutagen](https://github.com/quodlibet/mutagen) | Song tags |
 | [Python](https://www.python.org) and [PyInstaller](https://pyinstaller.org) | Run and package the download engine |
 | [Rust](https://www.rust-lang.org) | The app's language |
-| [Slint](https://slint.dev) | The user interface |
-| [rfd](https://github.com/PolyMeilex/rfd), [Serde](https://serde.rs), [image](https://github.com/image-rs/image), [dirs](https://github.com/dirs-dev/dirs-rs) and [winresource](https://github.com/BenjaminRi/winresource) | App libraries |
+| [Tauri](https://tauri.app) and [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) | The window and the screens |
+| [rfd](https://github.com/PolyMeilex/rfd), [Serde](https://serde.rs) and [dirs](https://github.com/dirs-dev/dirs-rs) | App libraries |
 | [Inno Setup](https://jrsoftware.org/isinfo.php) | The installer |
 
 Every package and library, with its version, license and source, is listed in [THIRD_PARTY.md](THIRD_PARTY.md).
@@ -99,6 +108,6 @@ Every package and library, with its version, license and source, is listed in [T
 
 uiSpot's own code is under the [MIT License](LICENSE).
 
-A built installer also contains other people's software under their own licenses. It uses Slint under the GPL, so the app, the download engine inside it and FFmpeg are all distributed under the GPL, version 3. The license texts are installed in the `licenses` folder, and [THIRD_PARTY.md](THIRD_PARTY.md) links to each project's source. If you share a build, follow those licenses too.
+A built installer also contains other people's software under their own licenses. The download engine and FFmpeg are distributed under the GPL, version 3. The license texts are installed in the `licenses` folder, and [THIRD_PARTY.md](THIRD_PARTY.md) links to each project's source. If you share a build, follow those licenses too.
 
 uiSpot is not affiliated with Spotify, YouTube or the spotDL project.

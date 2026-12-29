@@ -49,6 +49,7 @@ def list_playlist(engine, url: str, out_dir: str, fmt: str, preset: str) -> int:
             "title": song.name,
             "artists": ", ".join(song.artists),
             "have": path.exists(),
+            "path": str(path),
         }
         for song, path in zip(songs, files)
     ]
