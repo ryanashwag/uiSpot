@@ -6,3 +6,10 @@
 __pycache__/
 /.claude/
 /build.log
+
+# Secrets and personal data that should never be committed
+.env*
+cookies.txt
+settings.json
+playlists.json
+*.log

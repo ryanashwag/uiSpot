@@ -19,6 +19,7 @@ OutputDir=..\dist
 OutputBaseFilename=uiSpot-Setup
 Compression=lzma2
 SolidCompression=yes
+SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\uiSpot.exe
 
 ; Drop the old engine libraries so an update leaves no stale files behind.

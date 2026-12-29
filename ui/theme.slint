@@ -1,0 +1,48 @@
+// Every colour and size the screens use. Spacing is on a 4px grid.
+// Controls follow Windows 11 in its dark theme, over the app's own background.
+export global Theme {
+    // The near-black and blue the app has always had.
+    out property <color> background: #111113;
+    out property <color> flyout: #252527;
+    // The thin line between parts of a screen.
+    out property <color> divider: #27272a;
+    // The quiet fill of the message box.
+    out property <color> surface: #ffffff0a;
+
+    // Control fills and outlines.
+    out property <color> raised: #ffffff0f;
+    out property <color> raised-hover: #ffffff15;
+    out property <color> raised-pressed: #ffffff08;
+    out property <color> disabled-fill: #ffffff0b;
+    out property <color> border: #ffffff12;
+    out property <color> edge: #ffffff18;
+    out property <color> strong-edge: #ffffff8b;
+    out property <color> input-focused: #1e1e1eb3;
+
+    out property <color> text: #ffffff;
+    out property <color> muted: #ffffffc5;
+    out property <color> faint: #ffffff87;
+    out property <color> disabled-text: #ffffff5d;
+
+    out property <color> accent: #6cc4ff;
+    out property <color> accent-hover: #6cc4ffe6;
+    out property <color> accent-pressed: #6cc4ffcc;
+    out property <color> on-accent: #000000;
+    out property <color> danger: #f87171;
+    out property <color> warning: #fbbf24;
+    out property <color> success: #4ade80;
+
+    out property <length> small: 12px;
+    out property <length> detail: 13px;
+    out property <length> body: 14px;
+    out property <length> title: 20px;
+
+    // Controls and rows; flyouts are rounder.
+    out property <length> radius: 4px;
+    out property <length> radius-flyout: 8px;
+
+    out property <length> control: 32px;
+    out property <length> control-large: 36px;
+    out property <length> page-margin: 16px;
+    out property <length> page-width: 920px;
+}

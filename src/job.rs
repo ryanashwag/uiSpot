@@ -72,6 +72,19 @@ pub struct Song {
 }
 
 impl Song {
+    /// The name to show. A failed lookup only knows the link, which is long.
+    pub fn label(&self) -> String {
+        let name = if self.title.is_empty() { &self.id } else { &self.title };
+        let Some(path) = name.strip_prefix("https://open.spotify.com/") else {
+            return name.clone();
+        };
+        let mut parts = path.split(['?', '#']).next().unwrap_or_default().rsplit('/');
+        match (parts.next(), parts.next()) {
+            (Some(id), Some(kind)) => format!("Unknown {kind} ({id})"),
+            _ => name.clone(),
+        }
+    }
+
     /// True if this is a finished Spotify track, whose audio can be changed.
     pub fn fixable(&self) -> bool {
         !self.state.unfinished()
@@ -442,6 +455,16 @@ mod tests {
         let plan = job.plan(&[0, 1]);
         assert_eq!(plan[0], Batch { queries: vec!["b".into()], extra: Vec::new() });
         assert_eq!(plan[1].queries, [format!("L|{id}")]);
+    }
+
+    #[test]
+    fn a_link_is_not_shown_as_a_title() {
+        let mut job = Job::default();
+        let id = "https://open.spotify.com/track/abc";
+        job.add_songs(vec![SongInfo { id: id.into(), title: id.into(), artists: String::new() }]);
+        assert_eq!(job.songs[0].label(), "Unknown track (abc)");
+        job.songs[0].title = "Sneaky".into();
+        assert_eq!(job.songs[0].label(), "Sneaky");
     }
 
     #[test]

@@ -1,4 +1,6 @@
-import { LineEdit, Button } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton, ButtonKind, Cover, Input } from "widgets.slint";
 
 export struct PlaylistCard {
     url: string,
@@ -30,47 +32,32 @@ component Card inherits Rectangle {
     in property <PlaylistCard> card;
     in property <bool> busy;
 
-    width: 160px;
-    height: 240px;
-
     VerticalLayout {
-        spacing: 3px;
+        spacing: 4px;
 
-        Rectangle {
-            width: 160px;
-            height: 160px;
-            background: #27272a;
-            clip: true;
-            if !root.card.has-cover: Text {
-                text: "♪";
-                color: #71717a;
-                font-size: 48px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            if root.card.has-cover: Image {
-                width: 100%;
-                height: 100%;
-                source: root.card.cover;
-                image-fit: cover;
-            }
+        Cover {
+            height: self.width;
+            source: root.card.cover;
+            has-cover: root.card.has-cover;
         }
-        Text { text: root.card.name; color: #f4f4f5; overflow: elide; }
+        Text { text: root.card.name; color: Theme.text; overflow: elide; }
         Text {
             text: root.card.info;
-            color: root.card.has-new ? #4ade80 : #a1a1aa;
-            font-size: 12px;
+            color: root.card.has-new ? Theme.success : Theme.muted;
+            font-size: Theme.small;
             overflow: elide;
         }
         HorizontalLayout {
-            spacing: 6px;
-            Button {
+            spacing: 8px;
+            AppButton {
+                horizontal-stretch: 1;
                 text: "Sync";
                 accessible-label: "Sync " + root.card.name;
                 enabled: !root.busy;
                 clicked => { PlaylistStore.sync(root.card.url); }
             }
-            Button {
+            AppButton {
+                horizontal-stretch: 1;
                 text: "Remove";
                 accessible-label: "Remove " + root.card.name;
                 clicked => { PlaylistStore.remove(root.card.url); }
@@ -86,14 +73,17 @@ export component PlaylistsScreen inherits VerticalLayout {
 
     HorizontalLayout {
         spacing: 8px;
-        LineEdit {
+        Input {
+            height: Theme.control-large;
             placeholder-text: "Paste a Spotify playlist or album link…";
             text <=> PlaylistStore.link;
             accepted => { PlaylistStore.add(); }
         }
-        Button {
+        AppButton {
+            height: Theme.control-large;
+            min-width: 104px;
             text: "Add";
-            primary: true;
+            kind: ButtonKind.primary;
             enabled: PlaylistStore.link != "";
             clicked => { PlaylistStore.add(); }
         }
@@ -103,46 +93,56 @@ export component PlaylistsScreen inherits VerticalLayout {
         spacing: 8px;
         Text {
             text: PlaylistStore.message;
-            color: #a1a1aa;
+            color: Theme.muted;
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
         }
-        Button {
+        AppButton {
             text: "Check all";
             enabled: !PlaylistStore.checking && PlaylistStore.cards.length > 0;
             clicked => { PlaylistStore.check-all(); }
         }
-        Button {
+        AppButton {
             text: "Sync all";
             enabled: !root.busy && PlaylistStore.cards.length > 0;
             clicked => { PlaylistStore.sync-all(); }
         }
     }
 
-    Rectangle { height: 1px; background: #27272a; }
+    Rectangle { height: 1px; background: Theme.divider; }
 
     area := Rectangle {
         vertical-stretch: 1;
         min-height: 68px;
 
-        property <length> gap: 14px;
+        property <length> gap: 16px;
         property <int> columns: max(1, floor((self.width + self.gap) / (160px + self.gap)));
+        // The columns share the whole width, so the grid lines up with the rows above.
+        property <length> tile-width: (self.width - (self.columns - 1) * self.gap) / self.columns;
+        // The square picture, then the name, the line under it and the buttons.
+        property <length> tile-height: self.tile-width + 88px;
 
         if PlaylistStore.cards.length == 0: Text {
             text: "No playlists yet. Paste a link above and press Add.";
-            color: #71717a;
+            color: Theme.faint;
             horizontal-alignment: center;
             vertical-alignment: center;
             wrap: word-wrap;
         }
 
-        Flickable {
-            content-height: ceil(PlaylistStore.cards.length / area.columns) * (240px + area.gap);
+        if PlaylistStore.cards.length > 0: ScrollView {
+            x: 0;
+            // The scroll bar sits in the page margin.
+            width: parent.width + Theme.page-margin;
+            content-width: area.width;
+            content-height: ceil(PlaylistStore.cards.length / area.columns) * (area.tile-height + area.gap) - area.gap;
 
             for card[i] in PlaylistStore.cards: Card {
-                x: mod(i, area.columns) * (160px + area.gap);
-                y: floor(i / area.columns) * (240px + area.gap);
+                x: mod(i, area.columns) * (area.tile-width + area.gap);
+                y: floor(i / area.columns) * (area.tile-height + area.gap);
+                width: area.tile-width;
+                height: area.tile-height;
                 card: card;
                 busy: root.busy;
             }

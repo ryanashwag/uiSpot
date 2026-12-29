@@ -1,0 +1,176 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton, Input } from "widgets.slint";
+
+export struct Match {
+    url: string,
+    title: string,
+    by: string,
+    length: string,
+    difference: string,
+    // How far the length is off: 0 about the same, 1 a little, 2 a lot.
+    off: int,
+    official: bool,
+}
+
+component MatchItem inherits Rectangle {
+    in property <Match> match;
+    in property <bool> interactive;
+
+    callback listen();
+    callback use();
+
+    height: 60px;
+
+    HorizontalLayout {
+        padding: 8px;
+        // Lines the buttons up with Back; the scroll bar is further out.
+        padding-right: Theme.page-margin;
+        spacing: 8px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text { text: root.match.title; color: Theme.text; overflow: elide; }
+            Text {
+                text: (root.match.official ? "✓ Official · " : "") + root.match.by;
+                color: root.match.official ? Theme.success : Theme.muted;
+                font-size: Theme.small;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            width: 104px;
+            alignment: center;
+            spacing: 2px;
+            Text { text: root.match.length; color: Theme.text; horizontal-alignment: right; }
+            Text {
+                text: root.match.difference;
+                color: root.match.off == 2 ? Theme.danger : root.match.off == 1 ? Theme.warning : Theme.muted;
+                font-size: Theme.small;
+                horizontal-alignment: right;
+            }
+        }
+
+        Rectangle { width: 4px; }
+
+        VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: "Listen";
+                accessible-label: "Listen to " + root.match.title;
+                enabled: root.interactive;
+                clicked => { root.listen(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            AppButton {
+                min-width: 56px;
+                text: "Use";
+                accessible-label: "Use " + root.match.title;
+                enabled: root.interactive;
+                clicked => { root.use(); }
+            }
+        }
+    }
+}
+
+export component FixScreen inherits VerticalLayout {
+    in property <bool> interactive;
+    in property <string> song-title;
+    in property <string> artists;
+    in property <string> length;
+    in property <string> status;
+    in property <bool> failed;
+    in property <[Match]> matches;
+    in-out property <string> link;
+    in-out property <string> link-error;
+
+    callback back();
+    callback listen(string);
+    callback use(string);
+
+    spacing: 10px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text { text: "Fix: " + root.song-title; color: Theme.text; font-weight: 700; overflow: elide; }
+            Text {
+                text: root.artists + (root.length == "" ? "" : " · " + root.length);
+                color: Theme.muted;
+                font-size: Theme.small;
+                overflow: elide;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: "Back";
+                enabled: root.interactive;
+                clicked => { root.back(); }
+            }
+        }
+    }
+
+    Rectangle { height: 1px; background: Theme.divider; }
+
+    Rectangle {
+        vertical-stretch: 1;
+        min-height: 60px;
+
+        if root.matches.length == 0: Text {
+            text: root.status;
+            color: root.failed ? Theme.danger : Theme.faint;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+        ListView {
+            x: 0;
+            width: parent.width + Theme.page-margin;
+            for match in root.matches: MatchItem {
+                match: match;
+                interactive: root.interactive;
+                listen => { root.listen(match.url); }
+                use => { root.use(match.url); }
+            }
+        }
+    }
+
+    Rectangle { height: 1px; background: Theme.divider; }
+
+    Text {
+        text: "Or paste your own YouTube, YouTube Music or SoundCloud link";
+        color: Theme.muted;
+        font-size: Theme.small;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Input {
+            placeholder-text: "https://…";
+            accessible-label: "Your own link";
+            text <=> root.link;
+            enabled: root.interactive;
+            edited => { root.link-error = ""; }
+            accepted => { root.use(root.link); }
+        }
+        AppButton {
+            text: "Use this link";
+            enabled: root.link != "" && root.interactive;
+            clicked => { root.use(root.link); }
+        }
+    }
+    if root.link-error != "": Text {
+        text: root.link-error;
+        color: Theme.danger;
+        font-size: Theme.small;
+        wrap: word-wrap;
+    }
+}

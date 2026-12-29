@@ -58,8 +58,21 @@ Assert-Ok 'PyInstaller'
 $latest = Join-Path $root 'dist\latest.json'
 Remove-Item $latest -ErrorAction SilentlyContinue
 $env:UISPOT_BUILD = (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
+# The compiler writes source paths into the program; keep the builder's folders out of it.
+# This variable replaces the flags in .cargo\config.toml, so crt-static is repeated.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$env:CARGO_ENCODED_RUSTFLAGS = @(
+    '-C', 'target-feature=+crt-static',
+    "--remap-path-prefix=$cargoHome=cargo",
+    "--remap-path-prefix=$root=uiSpot"
+) -join [char]0x1f
 Push-Location $root
-try { cargo build --release; Assert-Ok 'cargo build' } finally { Pop-Location }
+try { cargo build --release; Assert-Ok 'cargo build' }
+finally { Pop-Location; Remove-Item Env:CARGO_ENCODED_RUSTFLAGS }
+$built = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $root 'target\release\uispot.exe')))
+foreach ($private in $env:USERPROFILE, $root) {
+    if ($built.IndexOf($private, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "uispot.exe contains $private" }
+}
 Copy-Item (Join-Path $root 'target\release\uispot.exe') (Join-Path $app 'uiSpot.exe') -Force
 
 # Installer

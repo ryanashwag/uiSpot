@@ -72,7 +72,7 @@ fn row(song: &Song) -> SongRow {
     };
     SongRow {
         id: song.id.as_str().into(),
-        title: if song.title.is_empty() { &song.id } else { &song.title }.into(),
+        title: song.label().into(),
         artists: song.artists.as_str().into(),
         status: status.into(),
         error: match &song.state {
@@ -300,7 +300,7 @@ impl Run {
                     if let Some(i) = job.result(&id, ok, skipped, error, path) {
                         self.show(&job, &[i]);
                         if let State::Failed(why) = &job.songs[i].state {
-                            let detail = format!("{}: {why}", job.songs[i].title);
+                            let detail = format!("{}: {why}", job.songs[i].label());
                             self.post(move |ui| ui.set_detail(detail.into()));
                         }
                     }

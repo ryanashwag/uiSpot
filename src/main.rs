@@ -4,6 +4,7 @@ mod engine;
 mod fix;
 mod job;
 mod playlists;
+mod zoom;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -33,13 +34,15 @@ const NAMES: [&str; 5] =
 #[serde(default)]
 struct Settings {
     folder: Option<PathBuf>,
-    /// Where newer builds appear. Unset means the dist folder this app was built in.
+    /// Where newer builds appear, such as the dist folder of a local checkout.
     update_from: Option<PathBuf>,
     format: Option<String>,
     quality: Option<String>,
     name: Option<String>,
     lyrics: bool,
     overwrite: bool,
+    /// Interface size in percent. Unset means 100.
+    scale: Option<u32>,
 }
 
 /// Set by scripts/build.ps1; 0 for a plain `cargo build`.
@@ -130,6 +133,35 @@ fn default_folder() -> PathBuf {
         .or_else(|| dirs::home_dir().map(|h| h.join("Music")))
         .unwrap_or_else(|| PathBuf::from("."))
         .join("uiSpot")
+}
+
+/// A long path with the middle left out, so the drive and the last folders show.
+fn short_path(path: &str, max: usize) -> String {
+    if path.chars().count() <= max {
+        return path.to_string();
+    }
+    let parts: Vec<&str> = path.split('\\').collect();
+    let head = parts[0];
+    let mut tail = String::new();
+    for part in parts.iter().skip(1).rev() {
+        let longer = if tail.is_empty() { part.to_string() } else { format!("{part}\\{tail}") };
+        if !tail.is_empty() && head.chars().count() + longer.chars().count() + 3 > max {
+            break;
+        }
+        tail = longer;
+    }
+    let short = format!("{head}\\…\\{tail}");
+    if tail.is_empty() || short.chars().count() >= path.chars().count() {
+        path.to_string()
+    } else {
+        short
+    }
+}
+
+fn show_folder(ui: &AppWindow, folder: &Path) {
+    let full = folder.display().to_string();
+    ui.set_folder_short(short_path(&full, 48).into());
+    ui.set_folder(full.into());
 }
 
 /// The folder holding engine\ and tools\. UISPOT_DIR overrides it for development.
@@ -268,6 +300,11 @@ impl App {
     }
 }
 
+thread_local! {
+    /// Set once the window is ready; closes the app after an installer was started.
+    static UPDATE_STARTED: RefCell<Option<Rc<dyn Fn()>>> = RefCell::default();
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
     let settings = load_settings();
@@ -280,13 +317,26 @@ fn main() -> Result<(), slint::PlatformError> {
         search: fix::Search::default(),
         fixing: RefCell::default(),
     });
-    ui.set_folder(app.folder.borrow().display().to_string().into());
+    show_folder(&ui, &app.folder.borrow());
     ui.set_format_index(index_of(&FORMATS, settings.format.as_deref()) as i32);
     ui.set_quality_index(index_of(&QUALITIES, settings.quality.as_deref()) as i32);
     ui.set_name_index(index_of(&NAMES, settings.name.as_deref()) as i32);
     ui.set_lyrics(settings.lyrics);
     ui.set_overwrite(settings.overwrite);
     ui.set_songs(ModelRc::new(VecModel::<SongRow>::default()));
+    let scale = settings.scale.unwrap_or(100);
+    ui.set_scale_index(zoom::index_of(scale) as i32);
+    let size = zoom::Zoom::start(&ui, zoom::percent(zoom::index_of(scale) as i32));
+
+    ui.on_scale_selected({
+        let (weak, size) = (ui.as_weak(), size.clone());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let percent = zoom::percent(ui.get_scale_index());
+            size.set(&ui, percent);
+            remember(&ui, |settings| settings.scale = Some(percent));
+        }
+    });
 
     ui.on_download({
         let (weak, app) = (ui.as_weak(), app.clone());
@@ -397,7 +447,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             *app.folder.borrow_mut() = picked.clone();
             if let Some(ui) = weak.upgrade() {
-                ui.set_folder(picked.display().to_string().into());
+                show_folder(&ui, &picked);
                 remember(&ui, |settings| settings.folder = Some(picked));
             }
         }
@@ -420,9 +470,13 @@ fn main() -> Result<(), slint::PlatformError> {
             if ui.get_busy() {
                 return;
             }
-            let from = load_settings()
-                .update_from
-                .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "\\dist")));
+            let Some(from) = load_settings().update_from else {
+                ui.set_status("Update failed".into());
+                ui.set_detail(
+                    r#"No update folder set. Add "update_from" to %APPDATA%\uiSpot\settings.json."#.into(),
+                );
+                return;
+            };
             ui.set_detail("".into());
             let started = find_update(&from).and_then(|setup| {
                 let Some(setup) = setup else { return Ok(false) };
@@ -435,7 +489,9 @@ fn main() -> Result<(), slint::PlatformError> {
             match started {
                 // Quit so the installer can replace our files; it reopens the app.
                 Ok(true) => {
-                    let _ = slint::quit_event_loop();
+                    if let Some(leave) = UPDATE_STARTED.with(|done| done.borrow().clone()) {
+                        leave();
+                    }
                 }
                 Ok(false) => ui.set_status("You have the newest version".into()),
                 Err(e) => {
@@ -448,9 +504,24 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let checker = playlists::setup(&ui, app.clone());
 
+    // Ends the program here rather than by way of the event loop, which could keep
+    // running with its window gone after a download.
+    let leave: Rc<dyn Fn()> = Rc::new(move || {
+        checker.shut_down();
+        app.shut_down();
+        std::process::exit(0);
+    });
+    ui.window().on_close_requested({
+        let leave = leave.clone();
+        move || {
+            leave();
+            slint::CloseRequestResponse::HideWindow
+        }
+    });
+    UPDATE_STARTED.with(|done| *done.borrow_mut() = Some(leave.clone()));
+
     ui.run()?;
-    checker.shut_down();
-    app.shut_down();
+    leave();
     Ok(())
 }
 
@@ -472,6 +543,14 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"folder":"C:\\m","update_from":null}"#).unwrap();
         assert!(old.folder.is_some() && old.format.is_none() && old.quality.is_none());
         assert!(!old.lyrics && !old.overwrite);
+    }
+
+    #[test]
+    fn long_paths_keep_both_ends() {
+        assert_eq!(short_path(r"C:\Music", 48), r"C:\Music");
+        let long = r"C:\Users\someone\Music\A collection\Road trips\uiSpot";
+        assert_eq!(short_path(long, 30), r"C:\…\Road trips\uiSpot");
+        assert_eq!(short_path(long, 5), r"C:\…\uiSpot");
     }
 
     #[test]
