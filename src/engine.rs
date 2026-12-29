@@ -9,6 +9,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::import;
 use crate::job::{parse_line, Batch, Event, Job, Outcome, Stop};
 use crate::report::Failure;
 use crate::system::{Awake, ProcessTree};
@@ -306,6 +307,9 @@ impl Run {
     fn run_batch(&self, batch: &Batch, artists: &mut Vec<String>) -> Outcome {
         let mut command = Command::new(&self.engine);
         // "=" form so a query starting with "-" is not read as an option.
+        if let Some(folder) = import::folder() {
+            command.arg(format!("--imports={}", folder.display()));
+        }
         command
             .args(batch.queries.iter().map(|q| format!("--query={q}")))
             .args(&batch.extra)

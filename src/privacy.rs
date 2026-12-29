@@ -6,7 +6,7 @@
 
 use std::net::Ipv6Addr;
 
-use crate::links;
+use crate::{import, links};
 
 /// The names that tell whose computer this is.
 #[derive(Default)]
@@ -16,8 +16,10 @@ pub struct Private {
 }
 
 pub fn clean(text: &str, private: &Private) -> String {
+    // An imported list's own link, wherever it appears.
+    let text = import::scrub(text);
     // Links and paths first: they hold most of the rest.
-    let text = links_and_paths(text);
+    let text = links_and_paths(&text);
     let text = secrets(&text);
     let text = emails(&text);
     let text = hosts(&text);
@@ -1026,7 +1028,16 @@ mod tests {
             "Could not find this exact song on Spotify.",
             "Could not read this playlist. Is it public?",
             "Could not read this playlist. Try again later.",
-            "This playlist can't be opened. If it is private, make it public in Spotify first.",
+            crate::import::PRIVATE,
+            crate::import::GONE,
+            crate::links::Refusal::Liked.reason(),
+            "That file has no Spotify songs in it. Choose the .csv or .zip that Exportify saved.",
+            "This file is from an older Exportify and has no Spotify links in it. Export it again, then choose the new file.",
+            "That file is too big for uiSpot to read.",
+            "That file could not be read.",
+            "Reading the file took too long.",
+            "Choose the file again.",
+            "Imported playlist",
             "That link is an artist, not a playlist or album.",
             "The disk is full. Make some room, then press Retry.",
             "The disk is full, so the queue is paused. Make some room, then press Start.",

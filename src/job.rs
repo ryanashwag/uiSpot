@@ -61,6 +61,9 @@ pub struct SongInfo {
     pub id: String,
     pub title: String,
     pub artists: String,
+    /// The link of the imported list it is from, if any.
+    #[serde(default)]
+    pub list: String,
 }
 
 /// How many songs of one list were left out, by why. See engine/left_out.py.
@@ -164,6 +167,9 @@ pub struct Song {
     pub add_only: bool,
     /// Asked for with a yes to every song of an artist, so a retry has it too.
     pub agreed: bool,
+    /// The imported list it is from, or empty. The engine takes its details from
+    /// there again, so that a retry or Fix gives the same file.
+    pub list: String,
     /// The technical reason it failed, for Copy details. Shared, as songs that
     /// failed together have the same one.
     pub cause: Arc<str>,
@@ -179,9 +185,21 @@ pub struct Ran {
 }
 
 impl Song {
+    /// What the engine is asked for to get this song again.
+    fn query(&self) -> String {
+        let audio = self.source.iter();
+        let from = Some(&self.list).filter(|list| !list.is_empty());
+        let parts: Vec<&str> =
+            from.into_iter().chain(audio).chain([&self.id]).map(String::as_str).collect();
+        parts.join("|")
+    }
+
     /// The name to show. A failed lookup only knows the link, which is long.
     pub fn label(&self) -> String {
         let name = if self.title.is_empty() { &self.id } else { &self.title };
+        if name.starts_with(crate::import::PREFIX) {
+            return "Imported playlist".into();
+        }
         let Some(path) = name.strip_prefix("https://open.spotify.com/") else {
             return name.clone();
         };
@@ -413,22 +431,21 @@ impl Job {
         let mut lookups = plain.clone();
         let mut fixes = Vec::new();
         for song in rows.iter().map(|&i| &self.songs[i]) {
-            let Some(link) = &song.source else {
+            if song.source.is_none() {
                 let how = (song.format.as_str(), song.add_only, song.agreed);
                 let groups = if song.artists.is_empty() { &mut lookups } else { &mut plain };
                 match groups.iter_mut().find(|g| g.0 == how) {
-                    Some(group) => group.1.push(song.id.clone()),
-                    None => groups.push((how, vec![song.id.clone()])),
+                    Some(group) => group.1.push(song.query()),
+                    None => groups.push((how, vec![song.query()])),
                 }
                 continue;
-            };
+            }
             let mut extra = vec!["--fix".to_string()];
             // A file saved to another folder stays where it is.
             if let Some(file) = song.file.as_ref().filter(|_| song.saved_in == folder) {
                 extra.push(format!("--replace={}", file.display()));
             }
-            let queries = vec![format!("{link}|{}", song.id)];
-            fixes.push(Batch { extra, ..Batch::new(queries, &song.format, song.add_only) });
+            fixes.push(Batch { extra, ..Batch::new(vec![song.query()], &song.format, song.add_only) });
         }
         let split = |groups: Vec<Group>| -> Vec<Batch> {
             let split = |((format, add_only, agreed), ids)| {
@@ -518,6 +535,7 @@ impl Job {
                         format: String::new(),
                         add_only: false,
                         agreed: false,
+                        list: String::new(),
                         cause: Arc::default(),
                         ran: Ran::default(),
                     });
@@ -534,6 +552,7 @@ impl Job {
             if song.title.is_empty() || info.title != info.id {
                 song.title = info.title;
                 song.artists = info.artists;
+                song.list = info.list;
             }
             rows.push(i);
         }
@@ -685,6 +704,7 @@ mod tests {
             id: id.into(),
             title: id.to_uppercase(),
             artists: "x".into(),
+            list: String::new(),
         }
     }
 
@@ -804,6 +824,28 @@ mod tests {
     }
 
     #[test]
+    fn an_imported_song_is_asked_for_by_its_list_again() {
+        let (id, list) = ("https://open.spotify.com/track/abc", "uispot:import:0123456789abcdef");
+        let mut job = Job::default();
+        let line = format!(
+            r#"@@{{"type":"songs","songs":[{{"id":"{id}","title":"T","artists":"A","list":"{list}"}}]}}"#
+        );
+        let Some(Event::Songs { songs }) = parse_line(&line) else { panic!() };
+        job.add_songs(songs, &batch());
+        job.result(id, false, false, "no".into(), None);
+        job.start_retry(&[id.into()]);
+        let folder = Path::new("C:/m");
+        assert_eq!(job.plan(&[0], folder)[0].queries, [format!("{list}|{id}")]);
+        job.result(id, true, false, String::new(), Some("C:/m/a.mp3".into()));
+        job.start_fix(id, "L".into(), "mp3");
+        assert_eq!(job.plan(&[0], folder)[0].queries, [format!("{list}|L|{id}")]);
+        // Listed anew by something else: no longer that list's.
+        job.begin();
+        job.add_songs(vec![info(id)], &batch());
+        assert_eq!(job.plan(&[0], folder)[0].queries, [id]);
+    }
+
+    #[test]
     fn a_later_download_keeps_the_list_and_counts_only_itself() {
         let mut job = job();
         job.result("a", true, false, String::new(), Some("C:/m/a.mp3".into()));
@@ -876,6 +918,7 @@ mod tests {
             id: id.into(),
             title: id.into(),
             artists: String::new(),
+            list: String::new(),
         };
         let mut job = Job::default();
         job.add_songs(vec![info("a"), failed("list"), info("b")], &batch());
@@ -902,7 +945,7 @@ mod tests {
     #[test]
     fn a_retried_playlist_does_not_take_over_other_requests() {
         let id = "https://open.spotify.com/track/abc";
-        let failed = || SongInfo { id: "list".into(), title: "list".into(), artists: String::new() };
+        let failed = || SongInfo { id: "list".into(), title: "list".into(), artists: String::new(), list: String::new() };
         let sync = Batch::new(Vec::new(), "mp3", true);
         let mut job = Job::default();
         job.add_songs(vec![info(id)], &batch());
@@ -1070,7 +1113,7 @@ mod tests {
 
     #[test]
     fn a_retry_of_an_agreed_artist_stays_agreed() {
-        let failed = |id: &str| SongInfo { id: id.into(), title: id.into(), artists: String::new() };
+        let failed = |id: &str| SongInfo { id: id.into(), title: id.into(), artists: String::new(), list: String::new() };
         let mut job = Job::default();
         let agreed = Batch { agreed: true, ..batch() };
         job.add_songs(vec![failed("artist")], &agreed);
@@ -1086,7 +1129,7 @@ mod tests {
     fn a_link_is_not_shown_as_a_title() {
         let mut job = Job::default();
         let id = "https://open.spotify.com/track/abc";
-        job.add_songs(vec![SongInfo { id: id.into(), title: id.into(), artists: String::new() }], &batch());
+        job.add_songs(vec![SongInfo { id: id.into(), title: id.into(), artists: String::new(), list: String::new() }], &batch());
         assert_eq!(job.songs[0].label(), "Unknown track (abc)");
         job.songs[0].title = "Sneaky".into();
         assert_eq!(job.songs[0].label(), "Sneaky");
@@ -1095,7 +1138,7 @@ mod tests {
     #[test]
     fn failed_lookup_keeps_the_names_shown() {
         let mut job = job();
-        job.add_songs(vec![SongInfo { id: "a".into(), title: "a".into(), artists: String::new() }], &batch());
+        job.add_songs(vec![SongInfo { id: "a".into(), title: "a".into(), artists: String::new(), list: String::new() }], &batch());
         assert_eq!((job.songs[0].title.as_str(), job.songs[0].artists.as_str()), ("A", "x"));
     }
 }

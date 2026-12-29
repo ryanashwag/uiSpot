@@ -33,7 +33,8 @@ Each time it opens, uiSpot asks GitHub what the newest version is, and shows a n
 - **Copy details** on a failure, to paste into a bug report ([more below](#copy-details))
 - **Fix match:** pick different audio when a song came out wrong
 - **From Spotify:** download the song the Spotify app on your PC is playing, without copying a link ([more below](#from-spotify))
-- **Playlists:** save playlists and albums, see which songs you already have, check for new ones and sync them
+- **Playlists:** save playlists and albums, see which songs you already have, check for new ones, and download all of them or only the ones you pick
+- **Import** private playlists and Liked Songs from a file ([more below](#private-playlists-and-liked-songs))
 - Songs stay listed until you close uiSpot or press **Clear list**, which keeps the files
 - Play a saved song, or show it in its folder
 - **Original quality:** keep YouTube's sound exactly as it is, in an m4a file, instead of converting it
@@ -56,6 +57,16 @@ If you change songs, press **Check again**. A paused song works too. If Spotify 
 
 There is no login: Windows tells uiSpot which song the app is playing. uiSpot only sees the Spotify app for Windows, so songs playing in a browser or on your phone don't show up.
 
+## Private playlists and Liked Songs
+
+uiSpot can't open a private playlist or your Liked Songs by link. [Exportify](https://exportify.app/), a free website that isn't part of uiSpot, can save them as a file for uiSpot to read:
+
+1. In uiSpot, open **Playlists**, press **Import**, then **Open Exportify**.
+2. On Exportify, sign in to Spotify and export one playlist, or all of them. You sign in there, never in uiSpot.
+3. Back in uiSpot, press **Choose file…** and pick the `.csv` or `.zip` it saved, or drop the file on the window. For a `.zip`, tick the playlists you want.
+
+The list then sits with your other playlists, and nothing is downloaded until you ask. It does not change when the playlist changes in Spotify: export it and import it again, and the same list is updated. Removing it keeps the songs you downloaded.
+
 ## Copy details
 
 When something fails, the message at the bottom has a **Copy details** button. It copies a short report that you can paste into a [GitHub issue](https://github.com/ryanashwag/uiSpot/issues). Nothing is sent anywhere: the text only goes to your clipboard when you press the button.
@@ -73,7 +84,7 @@ Song details come from Spotify, but the audio comes from YouTube, as it does in 
 - A higher quality setting cannot sound better than the YouTube source.
 - YouTube sometimes refuses downloads for a while. Trying again later usually helps.
 
-No Spotify account is needed. Playlists must be public.
+No Spotify account is needed. A link only works for a public playlist; for private ones, [import a file](#private-playlists-and-liked-songs).
 
 Only download music you have the right to download. You are responsible for following the law where you live and the terms of the services involved.
 

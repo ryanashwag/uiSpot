@@ -91,6 +91,10 @@ impl ProcessTree {
 /// returns false: two at once would overwrite each other's settings and lists.
 /// The mutex also shows the uninstaller that the app is open.
 pub fn only_instance() -> bool {
+    // A debug build trying things out in a folder of its own overwrites nothing.
+    if cfg!(debug_assertions) && std::env::var_os("UISPOT_DATA").is_some() {
+        return true;
+    }
     // The name is also in installer/uispot.iss.
     let name = wide("uiSpot-running");
     // SAFETY: the name is NUL-terminated. The handle is never closed, so the

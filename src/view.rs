@@ -8,7 +8,9 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::ask;
+use crate::import;
 use crate::job::{Song, State};
+use crate::links::Refusal;
 use crate::report::Failure;
 use crate::taskbar::{Shown, Taskbar};
 
@@ -87,6 +89,12 @@ pub struct Card {
     pub cover: Option<String>,
     /// Changes when the picture file is replaced.
     pub version: u64,
+    /// When an imported list was imported, in seconds; 0 for any other.
+    pub imported: u64,
+    /// The imported Liked Songs, whose tile is a heart.
+    pub heart: bool,
+    /// Four pictures, shown together instead of `cover`.
+    pub mosaic: Vec<String>,
 }
 
 /// A song found by name.
@@ -112,6 +120,7 @@ pub struct Search {
 #[derive(Serialize, Clone, PartialEq)]
 pub struct QueueRow {
     pub id: u64,
+    pub url: String,
     pub name: String,
     pub detail: String,
     pub cover: Option<String>,
@@ -122,6 +131,8 @@ pub struct QueueRow {
 pub struct QueueView {
     pub items: Vec<QueueRow>,
     pub paused: bool,
+    /// The link being downloaded, which has no row of its own.
+    pub running: Option<String>,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -155,6 +166,8 @@ pub struct View {
     /// The number of that failure if `detail` is it, so Copy details is offered;
     /// otherwise 0.
     pub copyable: u64,
+    /// The message is about a list that can be imported instead.
+    pub can_import: bool,
     /// How many failures have been shown, which numbers them.
     #[serde(skip)]
     pub failures: u64,
@@ -201,7 +214,8 @@ pub struct View {
 }
 
 impl View {
-    pub fn show_failure(&mut self, failure: Failure) {
+    pub fn show_failure(&mut self, mut failure: Failure) {
+        failure.message = import::scrub(&failure.message);
         self.detail = failure.message.clone();
         self.failure = Some(failure);
         // Two can read the same, so words do not tell them apart.
@@ -228,6 +242,8 @@ impl View {
         // Any other message set since takes the button away.
         let shown = |f: &Failure| f.message == self.detail && !self.detail.is_empty();
         self.copyable = if self.failure.as_ref().is_some_and(shown) { self.failures } else { 0 };
+        let offers = |said: &str| self.detail.contains(said);
+        self.can_import = offers(import::PRIVATE) || offers(Refusal::Liked.reason());
         self.newer = if self.tell_new { self.found_version.clone() } else { String::new() };
         // Messages come first: the notice waits until there is none.
         self.notice = !self.newer.is_empty()
@@ -406,9 +422,9 @@ fn row(song: &Song) -> SongRow {
         id: song.id.clone(),
         title: song.label(),
         artists: song.artists.clone(),
-        status,
+        status: import::scrub(&status),
         error: match &song.state {
-            State::Failed(why) => why.clone(),
+            State::Failed(why) => import::scrub(why),
             _ => String::new(),
         },
         progress,
@@ -442,6 +458,43 @@ mod tests {
         view.settle();
         assert_eq!(view.copyable, 0);
         assert!(view.failure_numbered(0).is_none());
+    }
+
+    #[test]
+    fn the_import_is_offered_where_it_helps() {
+        let mut view = View::default();
+        let mut offered = |said: &str| {
+            view.detail = said.into();
+            view.settle();
+            view.can_import
+        };
+        assert!(offered(import::PRIVATE));
+        assert!(offered(&format!("Road trip: {}", import::PRIVATE)));
+        assert!(offered(Refusal::Liked.reason()));
+        assert!(offered(&format!("Added 1 link. Skipped 1: {}", Refusal::Liked.reason())));
+        assert!(!offered(Refusal::Podcast.reason()));
+        assert!(!offered(""));
+    }
+
+    #[test]
+    fn the_internal_link_is_not_shown() {
+        let url = format!("{}0123456789abcdef", import::PREFIX);
+        let mut view = View::default();
+        view.show_failure(Failure { message: format!("{url}: no"), ..Default::default() });
+        view.settle();
+        assert!(!view.detail.contains("uispot:") && view.copyable != 0);
+
+        let mut job = crate::job::Job::default();
+        let info = crate::job::SongInfo { id: url.clone(), title: url.clone(), artists: String::new(), list: String::new() };
+        job.add_songs(vec![info], &crate::job::Batch::new(Vec::new(), "mp3", true));
+        job.result(&url, false, false, format!("could not read {url}"), None);
+        let row = row(&job.songs[0]);
+        let shown = [row.title.as_str(), &row.status, &row.error];
+        assert!(shown.iter().all(|text| !text.contains("uispot:")), "{shown:?}");
+        assert_eq!(row.title, "Imported playlist");
+        // The name the engine knows is kept.
+        job.songs[0].title = "Road trip".into();
+        assert_eq!(job.songs[0].label(), "Road trip");
     }
 
     #[test]

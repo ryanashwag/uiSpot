@@ -40,7 +40,7 @@ impl Refusal {
         match self {
             Refusal::YouTube => "YouTube links can't be used here, only Spotify ones.",
             Refusal::Liked => {
-                "Liked Songs are private. Copy them into a public playlist and paste its link."
+                "Liked Songs are private, but you can import them from a file."
             }
             Refusal::Podcast => "Podcasts can't be downloaded.",
             Refusal::Profile => "Profile links can't be used. Paste a playlist's own link.",

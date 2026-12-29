@@ -459,6 +459,27 @@ function drawMatches() {
   }));
 }
 
+// The picture of a playlist: its own, four side by side, or a heart for Liked Songs.
+function listArt(card) {
+  if (card.heart) return el("div", "art heart", "♥");
+  if (card.mosaic.length !== 4) return art(card.cover, card.version);
+  const box = el("div", "art mosaic");
+  box.append(...card.mosaic.map((path) => {
+    const img = el("img");
+    img.alt = "";
+    img.src = convertFileSrc(path) + (card.version ? `?v=${card.version}` : "");
+    return img;
+  }));
+  return box;
+}
+
+// The date in the user's own format, with the year if it is another one.
+function importedOn(seconds) {
+  const date = new Date(seconds * 1000);
+  const year = date.getFullYear() === new Date().getFullYear() ? undefined : "numeric";
+  return `From a file, ${date.toLocaleDateString(undefined, { day: "numeric", month: "short", year })}`;
+}
+
 let drawnLists = "";
 function drawLists() {
   const { cards } = view.playlists;
@@ -480,7 +501,8 @@ function drawLists() {
     line.append(sync, button("Remove", `Remove ${card.name}`, () => invoke("list_remove", { url: card.url })));
     const open = button("", `Show the songs in ${card.name}`, () => showList(card.url));
     open.className = "open";
-    open.append(art(card.cover, card.version), name, state);
+    open.append(listArt(card), name, state);
+    if (card.imported) open.append(el("div", "state", importedOn(card.imported)));
     node.append(open, line);
     return node;
   }));
@@ -488,6 +510,8 @@ function drawLists() {
 }
 
 let drawnList = "";
+// The songs of the open list that are not saved: { song, end, key }.
+let missing = [];
 async function drawList(card) {
   $("list-name").textContent = card.name;
   $("list-name").title = card.name;
@@ -501,17 +525,19 @@ async function drawList(card) {
   if (key !== drawnList) return;
   $("no-list-songs").hidden = found.length > 0;
   $("no-list-songs").textContent = card.checking ? "Reading the playlist…" : "No songs to show.";
+  missing = [];
+  const at = [...$("list-songs").children].findIndex((row) => row.contains(document.activeElement));
   $("list-songs").replaceChildren(...found.map((song, i) => {
     const row = el("li");
     const what = el("div", "grow");
     what.append(el("div", "", song.title), el("small", "", song.artists));
     const number = el("span", "number", i + 1);
-    const state = el("span", song.have ? "muted" : "new", song.have ? "Saved" : "Not downloaded");
     const end = el("div", "end");
-    end.append(state);
     row.append(number, what, end);
+    if (!song.have) missing.push({ song, end, key: "" });
     if (song.have) {
       row.className = "saved";
+      end.append(el("span", "muted", "Saved"));
       const open = (show) => invoke("list_file", { url: card.url, id: song.id, show });
       const play = button("", `Play ${song.title}`, () => open(false));
       play.className = "primary";
@@ -522,11 +548,50 @@ async function drawList(card) {
     }
     return row;
   }));
+  drawMissing();
+  if (at >= 0) $("list-songs").children[at]?.querySelector("button")?.focus();
+}
+
+// What each song that is not saved says: how its download is going, or a button.
+function drawMissing() {
+  if (!openList || !missing.length) return;
+  const known = new Map(songs.map((song) => [song.id, song]));
+  const waiting = new Set(queue.items.map((item) => item.url));
+  for (const row of missing) {
+    const { song, end } = row;
+    const now = known.get(song.id);
+    // "Saved" there can be about another format, so only while it is going on.
+    const going = now?.active || (view.busy && now && !now.canRetry);
+    const text = going ? now.status : waiting.has(song.id) || queue.running === song.id ? "Waiting" : "";
+    const error = text ? "" : now?.error ?? "";
+    const key = JSON.stringify([text, error]);
+    if (key === row.key) continue;
+    row.key = key;
+    const held = end.contains(document.activeElement);
+    const state = el("span", text ? "muted" : "danger", text || "Failed");
+    state.title = error;
+    let pressed = false;
+    const get = button("Download", `Download ${song.title}`, () => {
+      if (pressed) return;
+      pressed = true;
+      announce(`Added ${song.title} to the downloads.`);
+      invoke("list_download", { url: openList, id: song.id });
+    });
+    const box = el("div", "get");
+    if (text || error) box.append(state);
+    if (!text) box.append(get);
+    end.replaceChildren(box);
+    if (!held) continue;
+    // The keyboard stays in this row.
+    state.tabIndex = -1;
+    (text ? state : get).focus();
+  }
 }
 
 function showList(url) {
   openList = url;
   drawnList = "";
+  missing = [];
   $("list-songs").replaceChildren();
   $("no-list-songs").hidden = true;
   draw(view);
@@ -538,6 +603,168 @@ function closeList() {
   openList = null;
   draw(view);
 }
+
+// ---- Importing playlists from a file
+
+// The largest file taken. Also in src/import.rs.
+const FILE_LIMIT = 50 * 1024 * 1024;
+// `turn` counts the files, so that the answer about an earlier one is dropped.
+const importing = { open: false, step: "start", error: "", number: 0, turn: 0 };
+
+const songCount = (n) => `${n} ${n === 1 ? "song" : "songs"}`;
+
+function drawImport() {
+  const { open, step, error } = importing;
+  $("import").hidden = !open;
+  for (const part of ["start", "reading", "pick"]) $(`import-${part}`).hidden = step !== part;
+  $("import-title").textContent = step === "pick" ? "Which playlists?" : "Import private playlists and Liked Songs";
+  if ($("import-error").textContent !== error) $("import-error").textContent = error;
+  $("no-lists").hidden = open || view.playlists.cards.length > 0;
+}
+
+function importStep(step, error = "") {
+  const held = $("import").contains(document.activeElement) || document.activeElement === document.body;
+  importing.step = step;
+  importing.error = error;
+  drawImport();
+  // Its buttons come and go: the keyboard stays with the card.
+  if (held && importing.open && screen === "playlists") $("import").focus();
+}
+
+function openImport() {
+  if (screen !== "playlists" || openList || view.fix.open) show("playlists");
+  if (!importing.open) {
+    importing.open = true;
+    importStep("start");
+  }
+  $("import").parentElement.scrollTop = 0;
+  $("import").focus();
+}
+
+function closeImport() {
+  importing.turn += 1;
+  importing.open = false;
+  invoke("import_cancel");
+  drawImport();
+  if (screen === "playlists") $("import-open").focus();
+}
+
+// Reads one file. `ask` hands it to Rust and returns what was found in it.
+async function readImport(ask) {
+  const turn = ++importing.turn;
+  importStep("reading");
+  announce("Reading the file…");
+  let answer;
+  try {
+    answer = await ask();
+  } catch {
+    answer = { error: "That file could not be read.", lists: [] };
+  }
+  if (turn !== importing.turn || !answer) return;
+  if (answer.error) return importStep("start", answer.error);
+  if (!answer.lists.length) return importStep("start");
+  importing.number = answer.number;
+  if (answer.lists.length === 1) return addImported([0]);
+  $("import-found").textContent = `Found in ${answer.file}`;
+  $("import-lists").replaceChildren(...answer.lists.map((list) => {
+    const box = el("input");
+    box.type = "checkbox";
+    box.checked = true;
+    box.addEventListener("change", drawChosen);
+    const more = songCount(list.songs) + (list.here ? " · already here, will be updated" : "");
+    const label = el("label");
+    label.append(box, el("span", "grow", list.name), el("small", "muted", more));
+    const row = el("li");
+    row.append(label);
+    return row;
+  }));
+  drawChosen();
+  importStep("pick");
+  announce(`Which playlists? ${answer.lists.length} found.`);
+}
+
+const boxes = () => [...$("import-lists").querySelectorAll("input")];
+
+function drawChosen() {
+  const chosen = boxes().filter((box) => box.checked).length;
+  $("import-add").textContent = `Add ${chosen} ${chosen === 1 ? "playlist" : "playlists"}`;
+  $("import-add").disabled = !chosen;
+  $("import-all").textContent = chosen === boxes().length ? "Select none" : "Select all";
+}
+
+// By their places in the file only; Rust has the rest.
+async function addImported(chosen) {
+  const turn = importing.turn;
+  try {
+    await invoke("import_add", { number: importing.number, chosen });
+  } catch (why) {
+    if (turn === importing.turn) importStep("start", String(why));
+    return;
+  }
+  if (turn === importing.turn) closeImport();
+}
+
+async function chooseImport() {
+  const number = await invoke("import_pick");
+  if (number === null || !importing.open) return;
+  readImport(() => invoke("import_read", { number }));
+}
+
+function dropImport(file) {
+  if (file.size > FILE_LIMIT) {
+    importing.turn += 1;
+    invoke("import_cancel");
+    return importStep("start", "That file is too big for uiSpot to read.");
+  }
+  readImport(async () => {
+    const turn = importing.turn;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (turn !== importing.turn) return null;
+    const headers = { "x-file-name": encodeURIComponent(file.name.toWellFormed()) };
+    return invoke("import_drop", bytes, { headers });
+  });
+}
+
+// A file dropped anywhere must never replace the page. Text and links can still
+// be dropped into the boxes.
+const elementOf = (target) => (target instanceof Element ? target : target.parentElement);
+const takesDrop = (target) => importing.open && screen === "playlists" && Boolean(elementOf(target)?.closest("#playlists"));
+
+for (const act of ["dragenter", "dragover", "drop"]) {
+  document.addEventListener(act, (e) => {
+    const files = e.dataTransfer.types.includes("Files");
+    if (!files && elementOf(e.target)?.closest("input[type=text]")) return;
+    e.preventDefault();
+    const takes = files && takesDrop(e.target);
+    e.dataTransfer.dropEffect = takes ? "copy" : "none";
+    $("playlists").classList.toggle("dropping", takes && act !== "drop");
+    if (takes && act === "drop" && e.dataTransfer.files[0]) dropImport(e.dataTransfer.files[0]);
+  });
+}
+document.addEventListener("dragleave", (e) => {
+  if (!e.relatedTarget) $("playlists").classList.remove("dropping");
+});
+// A cover dragged by mistake is not a file to import.
+document.addEventListener("dragstart", (e) => {
+  if (e.target.tagName === "IMG") e.preventDefault();
+});
+
+$("import-open").addEventListener("click", openImport);
+$("import-offer").addEventListener("click", openImport);
+$("import-close").addEventListener("click", closeImport);
+$("import-no").addEventListener("click", closeImport);
+$("open-exportify").addEventListener("click", () => invoke("open_exportify"));
+$("import-choose").addEventListener("click", chooseImport);
+$("import-add").addEventListener("click", () => {
+  const chosen = boxes().flatMap((box, i) => (box.checked ? [i] : []));
+  importStep("reading");
+  addImported(chosen);
+});
+$("import-all").addEventListener("click", () => {
+  const all = boxes().some((box) => !box.checked);
+  for (const box of boxes()) box.checked = all;
+  drawChosen();
+});
 
 // ---- The message at the bottom
 
@@ -671,12 +898,15 @@ function draw(next) {
   $("spotify-find").disabled = spotify.finding;
 
   $("list-message").textContent = playlists.message;
-  $("no-lists").hidden = playlists.cards.length > 0;
+  drawImport();
   $("check-all").disabled = playlists.checking || !playlists.cards.length;
   $("sync-all").disabled = busy || !playlists.cards.length;
   $("add").disabled = !$("list-link").value.trim();
   drawLists();
-  if (listShown) drawList(card);
+  if (listShown) {
+    drawList(card);
+    drawMissing();
+  }
 
   $("settings-error").textContent = view.settingsError;
   $("busy-note").hidden = !busy;
@@ -696,6 +926,7 @@ function draw(next) {
   if ($("detail").textContent !== message) $("detail").textContent = message;
   if (before?.detail !== view.detail || before.copyable !== view.copyable) resetCopy();
   $("copy-details").hidden = !view.copyable;
+  $("import-offer").hidden = !view.canImport;
   const held = $("new-version").contains(document.activeElement);
   $("new-version").hidden = !view.notice;
   if (view.notice) {
@@ -738,10 +969,11 @@ $("download-form").addEventListener("submit", (e) => {
 });
 $("add-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (await invoke("list_add", { link: $("list-link").value })) {
-    $("list-link").value = "";
-    draw(view);
-  }
+  const added = await invoke("list_add", { link: $("list-link").value });
+  if (added === "no") return;
+  $("list-link").value = "";
+  draw(view);
+  if (added === "liked") openImport();
 });
 $("link-form").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -795,6 +1027,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (view.fix.open) invoke("fix_close");
   else if (openList) closeList();
+  else if (screen === "playlists" && importing.open) closeImport();
   else if (screen !== "downloads") show("downloads");
 });
 // Keep the Copy and Paste menu only where there is text to copy or paste.
@@ -827,6 +1060,7 @@ async function start() {
   await listen("queue", (e) => {
     queue = e.payload;
     drawQueue();
+    drawMissing();
   });
   await listen("songs-cleared", () => {
     songs = [];
@@ -835,7 +1069,10 @@ async function start() {
     setFilter(false);
     drawEmpty();
   });
-  await listen("song", (e) => songChanged(e.payload));
+  await listen("song", (e) => {
+    songChanged(e.payload);
+    drawMissing();
+  });
   await listen("song-removed", (e) => songRemoved(e.payload));
   const now = await invoke("snapshot");
   songs = now.songs;

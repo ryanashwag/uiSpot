@@ -5,6 +5,7 @@ mod describe;
 mod engine;
 mod files;
 mod fix;
+mod import;
 mod job;
 mod links;
 mod notify;
@@ -316,6 +317,7 @@ struct App {
     fixing: Mutex<String>,
     finder: now_playing::Finder,
     checker: playlists::Checker,
+    importer: import::Importer,
     /// The update the Install update button is about.
     offered: Mutex<Option<Offer>>,
     /// Held while looking for an update.
@@ -389,9 +391,8 @@ impl App {
     fn advance(&self, ui: &Ui, turns: &mut Turns, asked: bool) -> bool {
         let Some((number, item)) = turns.next() else { return false };
         self.job.lock().unwrap().begin();
-        let batch = Batch { agreed: item.agreed, ..Batch::new(vec![item.url], &item.format, false) };
         // Queued songs are a new download whether or not it started by itself.
-        self.start(ui, number, vec![batch], asked, true);
+        self.start(ui, number, vec![item.batch()], asked, true);
         true
     }
 
@@ -461,6 +462,14 @@ impl App {
                     view.stopped = paused;
                     view.show_failure(failure);
                 });
+            }
+            if let Some(item) = item.as_ref().filter(|item| !item.list.is_empty()) {
+                let job = self.job.lock().unwrap();
+                let song = job.position(&item.url).map(|i| &job.songs[i]);
+                let done = |song: &&job::Song| matches!(song.state, job::State::Saved | job::State::Skipped);
+                let file = song.filter(done).and_then(|song| song.file.clone());
+                drop(job);
+                self.checker.downloaded(ui, &item.list, &item.url, file);
             }
             // The window stays busy from one job to the next.
             if !self.advance(ui, &mut turns, false) {
@@ -673,6 +682,7 @@ impl App {
             self.worker.lock().unwrap().take()
         };
         self.asker.shut_down();
+        self.importer.shut_down();
         self.handle.state::<Ui>().close_taskbar();
         notify::withdraw();
         self.checker.shut_down();
@@ -1242,7 +1252,7 @@ fn list_songs(app: State<App>, url: String) -> Vec<playlists::ListSong> {
 }
 
 #[tauri::command]
-fn list_add(app: State<App>, ui: State<Ui>, link: String) -> bool {
+fn list_add(app: State<App>, ui: State<Ui>, link: String) -> playlists::Added {
     app.checker.add(&ui, &link)
 }
 
@@ -1259,6 +1269,25 @@ fn lists_check(app: State<App>, ui: State<Ui>) {
 #[tauri::command]
 fn list_sync(app: State<App>, ui: State<Ui>, url: String) -> bool {
     app.checker.sync(&ui, &app, vec![url])
+}
+
+/// Downloads one song of a saved list, or puts it in the queue.
+#[tauri::command]
+fn list_download(app: State<App>, ui: State<Ui>, url: String, id: String) {
+    let song = app.checker.songs(&url).into_iter().find(|song| song.id == id);
+    // Lists checked by an older version lack links.
+    let Some(song) = song.filter(|song| links::canonical(&song.id).as_ref() == Ok(&song.id)) else {
+        return;
+    };
+    let item = Item {
+        url: song.id,
+        format: ui.read(|view| view.format.clone()),
+        name: song.title,
+        detail: song.artists,
+        list: url,
+        ..Default::default()
+    };
+    app.add(&ui, vec![item]);
 }
 
 #[tauri::command]
@@ -1324,6 +1353,7 @@ fn setup(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         fixing: Mutex::default(),
         finder: now_playing::Finder::default(),
         checker: playlists::Checker::load(),
+        importer: Default::default(),
         offered: Mutex::default(),
         updating: Mutex::default(),
         asker: Default::default(),
@@ -1381,7 +1411,14 @@ fn main() {
             list_remove,
             lists_check,
             list_sync,
+            list_download,
             lists_sync,
+            import::import_pick,
+            import::import_read,
+            import::import_drop,
+            import::import_add,
+            import::import_cancel,
+            import::open_exportify,
         ])
         .setup(|app| setup(app.handle()))
         .on_window_event(|window, event| {

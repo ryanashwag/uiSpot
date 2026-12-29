@@ -176,6 +176,10 @@ progress::-webkit-progress-value { background: var(--accent); transition: width 
 .tile .state.new { color: var(--good); }
 .tile .state.problem { color: var(--danger); white-space: normal; }
 .tile .line { display: flex; gap: 6px; margin-top: 6px; }
+/* Playlists side by side are equally tall, with their buttons in line */
+#lists { align-items: stretch; }
+#lists .tile { display: flex; flex-direction: column; }
+#lists .line { margin-top: auto; padding-top: 6px; }
 .tile .line button { flex: 1; min-width: 0; padding: 0 6px; }
 
 .open { display: block; width: 100%; height: auto; padding: 0; border: 0; background: none; text-align: left; white-space: normal; }
@@ -183,7 +187,6 @@ progress::-webkit-progress-value { background: var(--accent); transition: width 
 .open .art { display: grid; }
 .open:hover .art { filter: brightness(1.08); }
 .rows .number { width: 28px; flex: none; text-align: right; color: var(--muted); }
-.rows .new { color: var(--good); }
 ol.rows { list-style: none; margin: 0; padding: 0; }
 .rows li { display: flex; align-items: center; gap: 12px; padding: 9px 14px; border-bottom: 1px solid var(--line); }
 .rows .grow { flex: 1; min-width: 0; }
@@ -244,6 +247,7 @@ svg .solid { fill: currentColor; stroke: none; }
 .rows .end { display: grid; justify-items: end; align-items: center; }
 .rows .end > * { grid-area: 1 / 1; }
 .acts { display: flex; gap: 6px; opacity: 0; }
+.get { display: flex; align-items: center; gap: 12px; }
 .acts button { display: inline-flex; align-items: center; gap: 6px; }
 .rows li.saved:hover { background: var(--card); }
 .rows li.saved:hover .acts, .rows li.saved:focus-within .acts { opacity: 1; }
@@ -270,8 +274,37 @@ svg .solid { fill: currentColor; stroke: none; }
   #ask-cover { width: 56px; }
   .ask .line { margin-top: 8px; }
 }
-.message #copy-details { height: 28px; min-width: 100px; border: 1px solid var(--line); background: var(--card); font-size: 13px; }
-.message #copy-details:hover { border-color: var(--muted); }
+.message #copy-details, .message #import-offer { height: 28px; border: 1px solid var(--line); background: var(--card); font-size: 13px; }
+.message #copy-details { min-width: 100px; }
+.message #copy-details:hover, .message #import-offer:hover { border-color: var(--muted); }
+
+/* Importing playlists from a file, at the top of the Playlists screen */
+#playlists .title { flex-wrap: wrap; }
+#list-message { white-space: normal; overflow-wrap: anywhere; }
+.ask.import { flex-direction: column; align-items: stretch; gap: 0; margin-bottom: 18px; }
+.import .head { display: flex; align-items: flex-start; gap: 8px; }
+.import h2 { flex: 1; min-width: 0; }
+.import .close { flex: none; height: 28px; padding: 0 8px; border: 0; background: none; color: var(--muted); }
+.import p { margin: 4px 0 0; }
+.step { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 0; border-top: 1px solid var(--line); }
+p + .step { margin-top: 12px; }
+.step .grow { flex: 1 1 140px; }
+.step small { display: block; }
+.step .no { flex: none; width: 24px; height: 24px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 12px; font-size: 12px; }
+.drop { padding: 14px; border: 1px dashed var(--muted); border-radius: 8px; text-align: center; color: var(--muted); font-size: 13px; }
+#playlists.dropping { outline: 2px dashed var(--accent); outline-offset: -6px; }
+#playlists.dropping .drop { border-color: var(--accent); color: var(--accent); }
+.found-in { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 12px; margin: 4px 0 10px; }
+.found-in .link { font-size: 12px; }
+#import-lists { max-height: max(120px, 40vh); overflow-y: auto; }
+#import-lists label { display: flex; align-items: center; gap: 12px; padding: 8px 4px; border-top: 1px solid var(--line); }
+#import-lists input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+#import-lists .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#import-lists small { font-size: 12px; text-align: right; }
+.import .end { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.art.heart { background: linear-gradient(135deg, var(--accent), #7a2a1c); color: #fff; font-size: 44px; }
+.art.mosaic { grid-template: repeat(2, minmax(0, 1fr)) / repeat(2, minmax(0, 1fr)); place-items: stretch; }
+.art.mosaic img { position: static; min-width: 0; min-height: 0; }
 
 /* All the songs, or only the failed ones */
 .filter { display: flex; gap: 6px; flex: none; margin-bottom: 6px; }

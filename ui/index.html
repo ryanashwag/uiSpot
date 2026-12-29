@@ -130,10 +130,47 @@
       <header class="title">
         <h1>Playlists</h1>
         <span id="list-message" role="status"></span>
+        <button id="import-open">Import</button>
         <button id="check-all">Check all</button>
         <button id="sync-all">Sync all</button>
       </header>
       <div class="scroll">
+        <div class="ask import" id="import" role="dialog" tabindex="-1" aria-labelledby="import-title" hidden>
+          <div class="head">
+            <h2 id="import-title"></h2>
+            <button type="button" class="close" id="import-close" aria-label="Close import">✕</button>
+          </div>
+          <div id="import-start">
+            <p class="muted">uiSpot can't open these by link. Exportify, a free website, can save them as a file.</p>
+            <div class="step">
+              <span class="no" aria-hidden="true">1</span>
+              <div class="grow">Sign in to Exportify and export a playlist, or all of them
+                <small class="muted">Exportify is not part of uiSpot. You sign in there, never in uiSpot.</small></div>
+              <button type="button" id="open-exportify">Open Exportify</button>
+            </div>
+            <div class="step">
+              <span class="no" aria-hidden="true">2</span>
+              <div class="grow">Choose the file it saved
+                <small class="muted">A .csv or .zip, usually in your Downloads folder</small></div>
+              <button type="button" class="primary" id="import-choose">Choose file…</button>
+            </div>
+            <div class="drop">or drop the file here</div>
+          </div>
+          <p class="muted" id="import-reading">Reading the file…</p>
+          <div id="import-pick">
+            <div class="found-in">
+              <span class="muted" id="import-found"></span>
+              <button type="button" class="link" id="import-all"></button>
+            </div>
+            <ul id="import-lists" aria-label="Playlists in the file"></ul>
+            <div class="end">
+              <button type="button" class="primary" id="import-add"></button>
+              <button type="button" id="import-no">Cancel</button>
+              <small class="muted">Nothing is downloaded yet.</small>
+            </div>
+          </div>
+          <p class="danger" id="import-error" role="alert"></p>
+        </div>
         <p class="empty" id="no-lists">No playlists yet. Paste a link above and press Add.</p>
         <ul class="grid" id="lists"></ul>
       </div>
@@ -223,6 +260,7 @@
 
     <div class="message" id="message" hidden>
       <div id="detail" role="alert"></div>
+      <button type="button" id="import-offer" hidden>Import</button>
       <button type="button" id="copy-details" hidden>Copy details</button>
       <button id="dismiss" aria-label="Dismiss message">✕</button>
     </div>

@@ -174,6 +174,21 @@ mod tests {
     }
 
     #[test]
+    fn an_imported_lists_link_is_never_copied() {
+        let url = "uispot:import:0123456789abcdef";
+        let failure = Failure {
+            message: format!("{url}: no"),
+            title: url.into(),
+            artists: url.into(),
+            cause: format!("ValueError: Not an imported list: '{url}'\n{url}").into(),
+            ..Default::default()
+        };
+        let out = text(&failure, &facts(), &Private::default());
+        assert!(!out.contains("uispot:") && !out.contains("0123456789abcdef"), "{out}");
+        assert!(out.contains("Not an imported list: 'an imported list'"), "{out}");
+    }
+
+    #[test]
     fn a_job_failure_has_no_song() {
         let failure = Failure::job("Could not reach Spotify.", "some song name", "opus", ran(), "");
         let out = text(&failure, &facts(), &Private::default());

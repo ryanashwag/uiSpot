@@ -26,6 +26,7 @@ from types import SimpleNamespace
 
 import artists
 import disk
+import imports
 import left_out
 import light_imports  # noqa: F401  before anything from spotDL
 from shortlinks import BadLink, resolve
@@ -42,7 +43,10 @@ STOPPED = {
     "full": "The disk is full. Make some room, then press Retry.",
     "unreachable": "Your music folder can't be reached. Is the drive plugged in?",
 }
-PRIVATE = "This playlist can't be opened. If it is private, make it public in Spotify first."
+PRIVATE = (  # src/import.rs has it too, to offer the import
+    "This playlist can't be opened. If it is private, make it public in Spotify, "
+    "or import it from a file."
+)
 AN_ARTIST = "That link is an artist, not a playlist or album."
 # Every way spotDL reads a query as an artist, whose every song it would fetch.
 ARTIST = re.compile(r"open\.spotify\.com/(?:intl-[\w-]+/)?artist/|spotify:artist:|artist:", re.I)
@@ -56,6 +60,7 @@ SONGS_AT_ONCE = 8
 # and could not tell half of one for what it is.
 CAUSE_LIMIT = 8000
 LINE_LIMIT = 100_000  # a longer line is left out altogether
+PICTURE_LIMIT = 5 * 1024 * 1024
 
 # File name presets: (folder fields, file name template). Keys match src/main.rs.
 NAMES = {
@@ -195,6 +200,14 @@ def last_answer(errors: list) -> str:
 
 
 def friendly_error(raw: str) -> str:
+    # spotDL fetches what a list did not say about a song, as it downloads it.
+    if "while reinitializing song" in raw:
+        lost = re.search(
+            r"^(RequestError|ConnectionError|ProxyError|ConnectTimeout)\b",
+            getattr(raw, "cause", ""),
+            re.M,
+        )
+        return OFFLINE if lost else "Could not look this up on Spotify."
     if "YT-DLP download error" in raw:
         return REFUSED
     if "YouTube Music is refusing" in raw:
@@ -241,9 +254,13 @@ class Covers:
 
         import requests
 
-        response = requests.get(url, timeout=10)
+        response = requests.get(url, timeout=10, allow_redirects=False, stream=True)
         response.raise_for_status()
-        data = response.content
+        data = b""
+        for chunk in response.iter_content(1 << 16):
+            data += chunk
+            if len(data) > PICTURE_LIMIT:
+                raise ValueError("the picture is too big")
         if data.startswith(b"\xff\xd8\xff"):
             path = self.folder / f"{stem}.jpg"
         elif data.startswith(b"\x89PNG"):
@@ -264,10 +281,12 @@ class Covers:
         import spotdl.utils.metadata as metadata_module
 
         def get(url, **kwargs):
+            # If this fails, spotDL leaves the picture out.
             try:
-                return SimpleNamespace(content=self._fetch(url).read_bytes())
-            except Exception:  # not a kind this class keeps, or no connection
-                return requests.get(url, **kwargs)
+                path = self._fetch(url)
+            except requests.RequestException:
+                path = self._fetch(url)
+            return SimpleNamespace(content=path.read_bytes())
 
         metadata_module.requests = SimpleNamespace(get=get)
 
@@ -616,6 +635,19 @@ def look_up_one(query: str, agreed: bool = False):
     to every song of an artist; without that an artist is not looked up at all."""
     from spotdl.utils.search import get_simple_songs, reinit_song
 
+    # An imported list is read from our own file: nobody is asked about it.
+    if imports.is_import(query) and "|" in query:
+        if song := imports.again(query):
+            return [song], ""
+        query = query.partition("|")[2]
+    if imports.is_import(query):
+        try:
+            name, found = imports.songs(query)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            return [], Why(imports.GONE, describe_error(exc))
+        left_out.name_list(name)
+        return found, ""
+
     try:
         link = resolve(query)
         if not agreed and ARTIST.search(link):
@@ -807,7 +839,11 @@ def place_songs(songs: list, preset: str, out: Path, fmt: str, settings) -> list
     taken = set()
     for index, song in enumerate(songs):
         # Album folders must be known now, and be the same on a retry.
-        if "album" in NAMES[preset][0] and not (song.album_name and song.album_artist):
+        # An imported song makes do with what its file said, so that the check of
+        # its list, which works offline, and the download give the same path.
+        imported = imports.is_import(song.list_url or "")
+        album = "album" in NAMES[preset][0] and not (song.album_name and song.album_artist)
+        if album and not imported:
             try:
                 songs[index] = song = reinit_song(song)
             except Exception as exc:
@@ -924,13 +960,17 @@ def download(
             name = target_path(song, preset, out, fmt, downloader.settings).name
             path = fix_target(song, path.with_name(name), old)
         files[song.url] = path
-        listing.append(
-            {"id": song.url, "title": song.name, "artists": ", ".join(song.artists)}
-        )
+        row = {"id": song.url, "title": song.name, "artists": ", ".join(song.artists)}
+        # A retry asks for it by this list again, see imports.py.
+        if imports.is_import(song.list_url or ""):
+            row["list"] = song.list_url
+        listing.append(row)
     # A retried query that cannot be looked up still gets a (failed) row.
     failures = [(q, message) for q, message in failures if q not in files]
     for query, _ in failures:
-        listing.append({"id": query, "title": query, "artists": ""})
+        # An imported list's link means nothing to anyone: its name is shown.
+        title = imports.name_of(query) if imports.is_import(query) else query
+        listing.append({"id": query, "title": title, "artists": ""})
     emit(type="songs", songs=listing)
 
     outcome = {}  # id -> ok
@@ -1025,12 +1065,15 @@ def download(
                 if stopped:  # meanwhile another song found out
                     break
 
+        # exportify.net names no picture: show the one found with the details.
+        if not song.cover_url and getattr(done_song, "cover_url", None):
+            covers.start([(song_id, done_song.cover_url)])
         if result is not None:
             result = Path(result).resolve()
         # Only ever move a file this job made.
         if result is None or result.parent != work or not result.exists():
             message = friendly_error(mine[-1] if mine else "")
-            if fix and message == REFUSED and "youtu" not in queries[0].split("|")[0]:
+            if fix and message == REFUSED and "youtu" not in queries[0].rpartition("|")[0]:
                 message = "The download from that link failed."
             cause = last_answer(mine) if mine else "spotDL made no file and gave no reason."
             if stopped:
@@ -1155,8 +1198,17 @@ def main() -> int:
     parser.add_argument("--artist", default="")
     parser.add_argument("--album", default="")
     parser.add_argument("--seconds", type=int, default=0)
+    # Where imported playlists are kept, see imports.py.
+    parser.add_argument("--imports")
+    # With --list-only: the pictures of an imported list are wanted.
+    parser.add_argument("--pictures", action="store_true")
+    # The query is an Exportify file; reports the lists in it, see imports.py.
+    parser.add_argument("--read-import", action="store_true")
+    parser.add_argument("--import-name", default="")
     args = parser.parse_args()
+    imports.folder = Path(args.imports) if args.imports else None
     asking = args.candidates or args.match or args.search or args.describe or args.count
+    asking = asking or args.read_import
     if not asking and not (args.out and args.staging):
         parser.error("--out and --staging are required")
 
@@ -1166,6 +1218,8 @@ def main() -> int:
         sys.stderr.reconfigure(errors="replace")
     sys.stdout = sys.stderr
     try:
+        if args.read_import:
+            return imports.read(sys.modules[__name__], args.query[0], args.import_name)
         if args.candidates:
             return candidates(args.query[0])
         if args.match:
@@ -1183,7 +1237,9 @@ def main() -> int:
             from playlists import list_playlist
 
             engine = sys.modules[__name__]
-            return list_playlist(engine, args.query[0], args.out, args.format, args.name)
+            return list_playlist(
+                engine, args.query[0], args.out, args.format, args.name, args.pictures
+            )
         return download(
             args.query,
             args.out,

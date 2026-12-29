@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ask::Questions;
 use crate::files;
-use crate::job::Stop;
+use crate::import;
+use crate::job::{Batch, Stop};
 use crate::links;
 use crate::view::{QueueRow, QueueView};
 
@@ -24,6 +25,8 @@ pub struct Item {
     pub cover: Option<String>,
     /// The user said yes to every song of this artist.
     pub agreed: bool,
+    /// The saved list it was picked from, if any.
+    pub list: String,
     /// Tells rows apart on screen.
     #[serde(skip)]
     pub id: u64,
@@ -40,6 +43,17 @@ impl Item {
         } else {
             &self.name
         }
+    }
+
+    /// The engine run for it. A song from a saved list is only added, like the
+    /// songs of a sync, and one from an imported list is found there again.
+    pub fn batch(&self) -> Batch {
+        let query = match import::is_import(&self.list) {
+            true => format!("{}|{}", self.list, self.url),
+            false => self.url.clone(),
+        };
+        let add_only = !self.list.is_empty();
+        Batch { agreed: self.agreed, ..Batch::new(vec![query], &self.format, add_only) }
     }
 }
 
@@ -167,12 +181,17 @@ impl Queue {
             let looking = item.name.is_empty() && !item.asked;
             QueueRow {
                 id: item.id,
+                url: item.url.clone(),
                 name: item.label().into(),
                 detail: if looking { "Looking up…".into() } else { item.detail.clone() },
                 cover: item.cover.clone(),
             }
         };
-        QueueView { items: self.waiting.iter().map(row).collect(), paused: self.paused }
+        QueueView {
+            items: self.waiting.iter().map(row).collect(),
+            paused: self.paused,
+            running: self.running.as_ref().map(|item| item.url.clone()),
+        }
     }
 
     /// The one being downloaded.
@@ -341,6 +360,23 @@ mod tests {
 
     fn urls(queue: &Queue) -> Vec<String> {
         queue.waiting.iter().map(|i| i.url.rsplit('/').next().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn a_song_from_a_list_is_only_added() {
+        let song = item("a");
+        assert_eq!(song.batch(), Batch::new(vec![song.url.clone()], "flac", false));
+        let linked = Item { list: "https://open.spotify.com/playlist/p".into(), ..song.clone() };
+        assert_eq!(linked.batch(), Batch::new(vec![song.url.clone()], "flac", true));
+        let list = "uispot:import:0123456789abcdef";
+        let imported = Item { list: list.into(), ..song.clone() };
+        assert_eq!(imported.batch().queries, [format!("{list}|{}", song.url)]);
+
+        let mut queue = Queue::default();
+        queue.add(vec![imported, item("b")]);
+        queue.take_next();
+        let view = queue.view();
+        assert_eq!((view.running, view.items.len()), (Some(song.url), 1));
     }
 
     #[test]
