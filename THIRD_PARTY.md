@@ -17,9 +17,8 @@ texts are in the `licenses` folder next to `uiSpot.exe`.
 - The installer carries Microsoft's WebView2 setup program, under Microsoft's
   license terms, and runs it only where WebView2 is missing.
 - The source of each component is linked below, at the version shipped where one
-  is known. Where a library's version is not stated, and for x264 and x265, whose
-  exact commit is not available, the link is to the project. These are the projects' own
-  servers, not copies kept with uiSpot.
+  is known. Where a library's version is not stated, the link is to the project.
+  These are the projects' own servers, not copies kept with uiSpot.
 
 ## Programs
 
@@ -77,8 +76,8 @@ listed.
 | vmaf | v3.2.1-71-ga6ed0f1 | BSD-2-Clause-Patent | <https://github.com/Netflix/vmaf/tree/a6ed0f1> |
 | vorbis | v1.3.7-37-g1b75110b | BSD-3-Clause | <https://github.com/xiph/vorbis/tree/1b75110b> |
 | vpx | v1.17.0-100-ge019cffb8 | BSD-3-Clause | <https://chromium.googlesource.com/webm/libvpx/+/e019cffb8> |
-| x264 | 0.165.3223 | GPL-2.0-or-later | <https://code.videolan.org/videolan/x264> |
-| x265 | 4.3-107-g0aa41217 | GPL-2.0-or-later | <https://bitbucket.org/multicoreware/x265_git> |
+| x264 | 0.165.3223 | GPL-2.0-or-later | <https://code.videolan.org/videolan/x264/-/tree/0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee> |
+| x265 | 4.3-107-g0aa41217 | GPL-2.0-or-later | <https://github.com/Multicorewareinc/x265/tree/0aa41217> |
 | xvidcore | 1.3.7-5 | GPL-2.0-or-later | <https://labs.xvid.com/source/> |
 | zeromq | 4.3.5-5 | MPL-2.0 | <https://github.com/zeromq/libzmq/tree/v4.3.5> |
 | zimg | release-3.0.6-253-g67e0603 | WTFPL | <https://github.com/sekrit-twc/zimg/tree/67e0603> |
