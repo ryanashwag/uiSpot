@@ -13,7 +13,8 @@ texts are in the `licenses` folder next to `uiSpot.exe`.
 - FFmpeg is a separate program under the GPL, version 3. The libraries built into
   it are listed in `licenses/ffmpeg/README.txt`, and the build comes from
   <https://www.gyan.dev/ffmpeg/builds/>.
-- uiSpot uses Slint under the Slint Royalty-free License 2.0.
+- uiSpot uses Slint under the GPL, version 3, so the built app is distributed
+  under that license too.
 - The source of each component, at the version shipped, is linked below.
 
 ## Programs

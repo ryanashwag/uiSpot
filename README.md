@@ -95,12 +95,10 @@ uiSpot exists thanks to:
 
 Every package and library, with its version, license and source, is listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
-[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)
-
 ## License
 
 uiSpot's own code is under the [MIT License](LICENSE).
 
-A built installer also contains other people's software under their own licenses. The download engine inside it, and FFmpeg, are under the GPL, version 3. The license texts are installed in the `licenses` folder, and [THIRD_PARTY.md](THIRD_PARTY.md) links to each project's source. If you share a build, follow those licenses too.
+A built installer also contains other people's software under their own licenses. It uses Slint under the GPL, so the app, the download engine inside it and FFmpeg are all distributed under the GPL, version 3. The license texts are installed in the `licenses` folder, and [THIRD_PARTY.md](THIRD_PARTY.md) links to each project's source. If you share a build, follow those licenses too.
 
 uiSpot is not affiliated with Spotify, YouTube or the spotDL project.
