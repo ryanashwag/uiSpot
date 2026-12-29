@@ -465,11 +465,11 @@ impl App {
             }
             if let Some(item) = item.as_ref().filter(|item| !item.list.is_empty()) {
                 let job = self.job.lock().unwrap();
-                let song = job.position(&item.url).map(|i| &job.songs[i]);
-                let done = |song: &&job::Song| matches!(song.state, job::State::Saved | job::State::Skipped);
-                let file = song.filter(done).and_then(|song| song.file.clone());
+                // If this run listed nothing, the row is from an earlier one.
+                let i = job.position(&item.url).filter(|_| ended.listed);
+                let saved = i.and_then(|i| playlists::Saved::of(&job.songs[i], &job.folder));
                 drop(job);
-                self.checker.downloaded(ui, &item.list, &item.url, file);
+                self.checker.downloaded(ui, &item.list, &item.url, saved);
             }
             // The window stays busy from one job to the next.
             if !self.advance(ui, &mut turns, false) {

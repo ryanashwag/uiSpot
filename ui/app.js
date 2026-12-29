@@ -526,9 +526,10 @@ async function drawList(card) {
   $("no-list-songs").hidden = found.length > 0;
   $("no-list-songs").textContent = card.checking ? "Reading the playlist…" : "No songs to show.";
   missing = [];
-  const at = [...$("list-songs").children].findIndex((row) => row.contains(document.activeElement));
+  const at = document.activeElement.closest("#list-songs li")?.dataset.id;
   $("list-songs").replaceChildren(...found.map((song, i) => {
     const row = el("li");
+    row.dataset.id = song.id;
     const what = el("div", "grow");
     what.append(el("div", "", song.title), el("small", "", song.artists));
     const number = el("span", "number", i + 1);
@@ -549,7 +550,15 @@ async function drawList(card) {
     return row;
   }));
   drawMissing();
-  if (at >= 0) $("list-songs").children[at]?.querySelector("button")?.focus();
+  // The keyboard stays with its song, on what it says if there is no button.
+  const same = at && [...$("list-songs").children].find((row) => row.dataset.id === at);
+  if (same) (same.querySelector("button") ?? same.querySelector(".end span"))?.focus();
+}
+
+// Once per frame at most: a long list hears about thousands of songs at once.
+let missingDue = 0;
+function drawMissingSoon() {
+  missingDue ||= requestAnimationFrame(() => { missingDue = 0; drawMissing(); });
 }
 
 // What each song that is not saved says: how its download is going, or a button.
@@ -560,8 +569,10 @@ function drawMissing() {
   for (const row of missing) {
     const { song, end } = row;
     const now = known.get(song.id);
-    // "Saved" there can be about another format, so only while it is going on.
-    const going = now?.active || (view.busy && now && !now.canRetry);
+    // "Saved" may be about a file from before, unless it is from the latest
+    // download, which the list has yet to be told about.
+    const latest = now?.job === view.job && !now.canRetry && (view.busy || view.playlists.checking);
+    const going = now?.active || latest;
     const text = going ? now.status : waiting.has(song.id) || queue.running === song.id ? "Waiting" : "";
     const error = text ? "" : now?.error ?? "";
     const key = JSON.stringify([text, error]);
@@ -570,6 +581,7 @@ function drawMissing() {
     const held = end.contains(document.activeElement);
     const state = el("span", text ? "muted" : "danger", text || "Failed");
     state.title = error;
+    state.tabIndex = -1;
     let pressed = false;
     const get = button("Download", `Download ${song.title}`, () => {
       if (pressed) return;
@@ -583,7 +595,6 @@ function drawMissing() {
     end.replaceChildren(box);
     if (!held) continue;
     // The keyboard stays in this row.
-    state.tabIndex = -1;
     (text ? state : get).focus();
   }
 }
@@ -905,7 +916,7 @@ function draw(next) {
   drawLists();
   if (listShown) {
     drawList(card);
-    drawMissing();
+    drawMissingSoon();
   }
 
   $("settings-error").textContent = view.settingsError;
@@ -1039,7 +1050,8 @@ dark.addEventListener("change", applyTheme);
 function songChanged({ index, row }) {
   // Its songs, also those that were listed already.
   if (adopting && adopting === view?.job) kept.add(row.id);
-  songs[index] = row;
+  // The download that it was last part of.
+  songs[index] = { ...row, job: view?.busy ? view.job : songs[index]?.job };
   drawSong(index);
   reveal(index);
 }
@@ -1060,7 +1072,7 @@ async function start() {
   await listen("queue", (e) => {
     queue = e.payload;
     drawQueue();
-    drawMissing();
+    drawMissingSoon();
   });
   await listen("songs-cleared", () => {
     songs = [];
@@ -1071,7 +1083,7 @@ async function start() {
   });
   await listen("song", (e) => {
     songChanged(e.payload);
-    drawMissing();
+    drawMissingSoon();
   });
   await listen("song-removed", (e) => songRemoved(e.payload));
   const now = await invoke("snapshot");

@@ -340,7 +340,8 @@ class Reading(unittest.TestCase):
             two = app_file([app_row(1), app_row(2)])
             self.assertEqual(why_not(zipped({"a.csv": two, "b.csv": two})), imports.TOO_BIG)
         with mock.patch.object(imports, "ROW_LIMIT", 3):
-            self.assertEqual(len(read(app_file(app_row(n) for n in range(9)))[0]["songs"]), 2)
+            self.assertEqual(len(read(app_file([app_row(1), app_row(2)]))[0]["songs"]), 2)
+            self.assertEqual(why_not(app_file(app_row(n) for n in range(3))), imports.TOO_BIG)
         with mock.patch.object(imports, "SONG_LIMIT", 3):
             found = read(app_file([app_row(n) for n in range(5)]))[0]
             self.assertEqual((len(found["songs"]), found["capped"]), (3, True))

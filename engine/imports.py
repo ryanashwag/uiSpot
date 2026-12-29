@@ -8,7 +8,6 @@ song is downloaded, as it does for a playlist's songs.
 import csv
 import functools
 import io
-import itertools
 import json
 import re
 import struct
@@ -179,7 +178,10 @@ def read_table(data: bytes) -> dict:
     text = data.decode("utf-8-sig", "replace")
 
     def rows():  # one at a time: a hostile file can hold millions
-        return itertools.islice(csv.reader(io.StringIO(text, newline="")), ROW_LIMIT)
+        for number, row in enumerate(csv.reader(io.StringIO(text, newline=""))):
+            if number == ROW_LIMIT:
+                raise Unreadable(TOO_BIG)
+            yield row
 
     layouts = (layout_of(row) for row in rows() if row and track_link(row[0]))
     layout = next((each for each in layouts if each), None)

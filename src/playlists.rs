@@ -338,25 +338,12 @@ impl Checker {
         })
     }
 
-    /// A song picked from list `url` was downloaded to `file`, or was not.
-    pub fn downloaded(&self, ui: &Ui, url: &str, id: &str, file: Option<PathBuf>) {
-        let key = Where::now(ui).key();
-        let mut locked = self.0.lock().unwrap();
-        let state = &mut *locked;
-        let checking = state.checking.as_deref() == Some(url);
-        let mut marked = false;
-        if let Some(file) = &file {
-            for list in &mut state.library.playlists {
-                if list.url == url {
-                    marked = !checking && mark(list, &key, id, file);
-                } else if list.songs.iter().any(|song| song.id == id && song.path == *file) {
-                    mark(list, &key, id, file); // the same file is in this list too
-                }
-            }
-        }
-        if marked {
+    /// A song picked from list `url` was downloaded, or was not.
+    pub fn downloaded(&self, ui: &Ui, url: &str, id: &str, saved: Option<Saved>) {
+        let mut state = self.0.lock().unwrap();
+        if saved.is_some_and(|saved| note_saved(&mut state, url, id, &saved)) {
             save(ui, &state.library);
-            show(ui, state);
+            show(ui, &state);
         } else if !state.synced.iter().any(|synced| synced == url) {
             // It may yet be retried: the list is counted again after that.
             state.synced.push(url.into());
@@ -750,20 +737,46 @@ fn apply(library: &mut Library, url: &str, found: &Found, key: &str) {
     playlist.counted_with = key.to_string();
 }
 
-/// Notes that one song of a list is there now, without checking the whole list.
-/// False if the list was last checked with other settings.
-fn mark(playlist: &mut Playlist, key: &str, id: &str, file: &Path) -> bool {
-    if playlist.counted_with != key {
-        return false;
+/// Where a song was downloaded to, and the key of the settings it had.
+pub struct Saved {
+    file: PathBuf,
+    key: String,
+}
+
+impl Saved {
+    /// None if the song was not saved.
+    pub fn of(song: &job::Song, folder: &Path) -> Option<Saved> {
+        let done = matches!(song.state, job::State::Saved | job::State::Skipped);
+        let place = Where {
+            folder: folder.display().to_string(),
+            format: file_type(&song.format).into(),
+            name: song.ran.name.clone(),
+        };
+        Some(Saved { file: song.file.clone().filter(|_| done)?, key: place.key() })
     }
-    let Some(song) = playlist.songs.iter_mut().find(|song| song.id == id) else { return false };
-    if song.path.extension() != file.extension() {
-        return false;
+}
+
+/// Notes that one song is there now in list `url` and in any other that has the
+/// same file, without checking them whole. False if list `url` has to be checked.
+fn note_saved(state: &mut State, url: &str, id: &str, saved: &Saved) -> bool {
+    let mut noted = false;
+    for list in &mut state.library.playlists {
+        // One checked with other settings expects another file.
+        let known = list.counted_with == saved.key;
+        let Some(song) = list.songs.iter_mut().find(|song| song.id == id && known) else { continue };
+        if list.url != url && song.path != saved.file {
+            continue;
+        }
+        song.have = true;
+        song.path = saved.file.clone();
+        list.new = list.songs.iter().filter(|song| !song.have).count();
+        noted |= list.url == url;
+        // A check that is running may have looked before the file was there.
+        if state.checking.as_ref() == Some(&list.url) && !state.queue.contains(&list.url) {
+            state.queue.push_back(list.url.clone());
+        }
     }
-    song.have = true;
-    song.path = file.into();
-    playlist.new = playlist.songs.iter().filter(|song| !song.have).count();
-    true
+    noted
 }
 
 /// True if the check of an imported list is about one that has since been
@@ -1000,13 +1013,46 @@ mod tests {
             counted_with: "k".into(),
             ..Default::default()
         };
-        assert!(!mark(&mut list, "other", "a", Path::new("C:/m/a.mp3")));
-        assert!(!mark(&mut list, "k", "x", Path::new("C:/m/x.mp3")));
-        assert!(!mark(&mut list, "k", "a", Path::new("C:/m/a.flac")));
-        assert_eq!(list.new, 2);
-        assert!(mark(&mut list, "k", "a", Path::new("C:/m/a (2).mp3")));
-        assert_eq!((list.new, list.songs[0].have, list.songs[1].have), (1, true, false));
-        assert_eq!(list.songs[0].path, Path::new("C:/m/a (2).mp3"));
+        list.url = "A".into();
+        // The same song in another list, and in one checked with other settings.
+        let same = Playlist { url: "B".into(), ..list.clone() };
+        let other = Playlist { url: "C".into(), counted_with: "other".into(), ..list.clone() };
+        let mut state = State::default();
+        state.library.playlists = vec![list, same, other];
+        state.checking = Some("B".into());
+
+        let saved = |file: &str, key: &str| Saved { file: file.into(), key: key.into() };
+        let new = |state: &State| state.library.playlists.iter().map(|p| p.new).collect::<Vec<_>>();
+        assert!(!note_saved(&mut state, "A", "a", &saved("C:/m/a.mp3", "another")));
+        assert!(!note_saved(&mut state, "A", "x", &saved("C:/m/x.mp3", "k")));
+        assert_eq!(new(&state), [2, 2, 2]);
+        assert!(note_saved(&mut state, "A", "a", &saved("C:/m/a.mp3", "k")));
+        assert_eq!(new(&state), [1, 1, 2]);
+        // The check that was running did not know yet.
+        assert_eq!(state.queue, ["B"]);
+        // Under another name it is the picked list's own.
+        assert!(note_saved(&mut state, "A", "b", &saved("C:/m/b (2).mp3", "k")));
+        assert_eq!(new(&state), [0, 1, 2]);
+        assert_eq!(state.library.playlists[0].songs[1].path, Path::new("C:/m/b (2).mp3"));
+    }
+
+    #[test]
+    fn only_a_song_that_was_saved_counts() {
+        let info = job::SongInfo {
+            id: "a".into(),
+            title: "A".into(),
+            artists: "x".into(),
+            list: String::new(),
+        };
+        let mut job = job::Job::default();
+        job.folder = "C:/m".into();
+        job.ran.name = "title".into();
+        job.add_songs(vec![info], &job::Batch::new(Vec::new(), "original", true));
+        assert!(Saved::of(&job.songs[0], &job.folder).is_none());
+        job.result("a", true, false, String::new(), Some("C:/m/A.m4a".into()));
+        let saved = Saved::of(&job.songs[0], &job.folder).unwrap();
+        // Its own settings, whatever is chosen by now.
+        assert_eq!((saved.key.as_str(), saved.file.as_path()), ("C:/m|m4a|title", Path::new("C:/m/A.m4a")));
     }
 
     #[test]
