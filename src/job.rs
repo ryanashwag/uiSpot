@@ -34,6 +34,21 @@ pub enum Event {
         #[serde(default)]
         cause: String,
     },
+    /// The disk filled up: the songs not saved have been told so.
+    Full {
+        #[serde(default)]
+        cause: String,
+    },
+    /// The save folder went away during the download.
+    Unreachable {
+        #[serde(default)]
+        cause: String,
+    },
+    /// A short link turned out to be an artist, which is only downloaded once
+    /// the user has said yes. `query` is what was asked for, `url` the artist.
+    Artist { query: String, url: String },
+    /// Songs that playlists and albums list but that cannot be downloaded.
+    LeftOut { lists: Vec<LeftOut> },
     Error {
         text: String,
         #[serde(default)]
@@ -46,6 +61,65 @@ pub struct SongInfo {
     pub id: String,
     pub title: String,
     pub artists: String,
+}
+
+/// How many songs of one list were left out, by why. See engine/left_out.py.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct LeftOut {
+    pub name: String,
+    /// Files from the computer of whoever made the list.
+    pub files: usize,
+    pub podcasts: usize,
+    /// No longer on Spotify.
+    pub gone: usize,
+    /// Nobody knows why.
+    pub other: usize,
+    /// Albums of an artist that could not be looked up.
+    pub albums: usize,
+}
+
+impl LeftOut {
+    /// The line in the message bar, or None if nothing was left out.
+    pub fn message(&self) -> Option<String> {
+        let total = self.files + self.podcasts + self.gone + self.other;
+        let albums = match self.albums {
+            0 => None,
+            1 => Some("1 album couldn't be looked up.".to_string()),
+            n => Some(format!("{n} albums couldn't be looked up.")),
+        };
+        if total == 0 {
+            return albums.map(|albums| format!("{}: {albums}", self.name));
+        }
+        let one = total == 1;
+        let songs = if one { "1 song was".into() } else { format!("{total} songs were") };
+        let mut message = format!("{}: {songs} left out.", self.name);
+        let kinds: Vec<&str> = [
+            (self.files, "a file from a computer", "files from a computer"),
+            (self.podcasts, "a podcast", "podcasts"),
+            (self.gone, "no longer on Spotify", "no longer on Spotify"),
+        ]
+        .into_iter()
+        .filter(|&(count, ..)| count > 0)
+        .map(|(_, single, many)| if one { single } else { many })
+        .collect();
+        // Reasons only if they cover every song that is missing.
+        if self.other == 0 {
+            if let Some((last, others)) = kinds.split_last() {
+                let listed = if others.is_empty() {
+                    (*last).to_string()
+                } else {
+                    format!("{} or {last}", others.join(", "))
+                };
+                let it = if one { "It is" } else { "They are" };
+                message.push_str(&format!(" {it} {listed}."));
+            }
+        }
+        if let Some(albums) = albums {
+            message = format!("{message} {albums}");
+        }
+        Some(message)
+    }
 }
 
 pub fn parse_line(line: &str) -> Option<Event> {
@@ -88,6 +162,8 @@ pub struct Song {
     pub format: String,
     /// From a playlist sync: never replace files, on the first run or a retry.
     pub add_only: bool,
+    /// Asked for with a yes to every song of an artist, so a retry has it too.
+    pub agreed: bool,
     /// The technical reason it failed, for Copy details. Shared, as songs that
     /// failed together have the same one.
     pub cause: Arc<str>,
@@ -133,11 +209,71 @@ pub struct Batch {
     pub extra: Vec<String>,
     pub format: String,
     pub add_only: bool,
+    /// The user said yes to every song of an artist among the queries. Without
+    /// this the engine looks no artist up.
+    pub agreed: bool,
 }
 
 impl Batch {
     pub fn new(queries: Vec<String>, format: &str, add_only: bool) -> Self {
-        Batch { queries, extra: Vec::new(), format: format.into(), add_only }
+        Batch { queries, extra: Vec::new(), format: format.into(), add_only, agreed: false }
+    }
+}
+
+/// What stops a download, and whatever waits behind it, until the user has seen
+/// to it: everything else would only fail the same way.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Stop {
+    /// Nothing could even be looked up: there is no internet.
+    Offline,
+    /// The disk is full.
+    Full,
+    /// The save folder is on a drive or share that is not there.
+    Unreachable,
+    /// Windows does not allow writing in the save folder.
+    Denied,
+}
+
+const UNREACHABLE: &str = "Your music folder can't be reached. Is the drive plugged in?";
+const DENIED: &str =
+    "Windows doesn't let uiSpot save in this folder. Choose another one in Settings.";
+
+impl Stop {
+    /// Said about a song or a download. Also in engine/engine.py.
+    pub fn song(self) -> &'static str {
+        match self {
+            Stop::Offline => OFFLINE,
+            Stop::Full => "The disk is full. Make some room, then press Retry.",
+            Stop::Unreachable => UNREACHABLE,
+            Stop::Denied => DENIED,
+        }
+    }
+
+    /// Said when the queue waits because of it.
+    pub fn queue(self) -> &'static str {
+        match self {
+            Stop::Offline => {
+                "Could not reach Spotify, so the queue is paused. Check your internet \
+                 connection, then press Start."
+            }
+            Stop::Full => {
+                "The disk is full, so the queue is paused. Make some room, then press Start."
+            }
+            Stop::Unreachable => UNREACHABLE,
+            Stop::Denied => DENIED,
+        }
+    }
+
+    /// The text of the notification about the paused queue.
+    pub fn notice(self) -> &'static str {
+        match self {
+            Stop::Offline => {
+                "Could not reach Spotify. Check your internet connection, then press Start."
+            }
+            Stop::Full => "The disk is full. Make some room, then press Start.",
+            Stop::Unreachable => UNREACHABLE,
+            Stop::Denied => DENIED,
+        }
     }
 }
 
@@ -147,8 +283,8 @@ pub enum Outcome {
     Cancelled,
     /// What to say, and the technical reason.
     Failed(String, Arc<str>),
-    /// Nothing could even be looked up: there is no internet. The technical reason.
-    Offline(Arc<str>),
+    /// Something the user has to see to first, and the technical reason.
+    Stopped(Stop, Arc<str>),
 }
 
 #[derive(Default, PartialEq, Debug)]
@@ -271,16 +407,18 @@ impl Job {
     /// waiting here in another format. `folder` is the save folder they will run
     /// with.
     pub fn plan(&self, rows: &[usize], folder: &Path) -> Vec<Batch> {
-        let mut plain: Vec<(&str, bool, Vec<String>)> = Vec::new();
+        // Songs asked for in the same way: format, add only, agreed.
+        type Group<'a> = ((&'a str, bool, bool), Vec<String>);
+        let mut plain: Vec<Group> = Vec::new();
         let mut lookups = plain.clone();
         let mut fixes = Vec::new();
         for song in rows.iter().map(|&i| &self.songs[i]) {
             let Some(link) = &song.source else {
-                let (format, add_only) = (song.format.as_str(), song.add_only);
+                let how = (song.format.as_str(), song.add_only, song.agreed);
                 let groups = if song.artists.is_empty() { &mut lookups } else { &mut plain };
-                match groups.iter_mut().find(|g| (g.0, g.1) == (format, add_only)) {
-                    Some(group) => group.2.push(song.id.clone()),
-                    None => groups.push((format, add_only, vec![song.id.clone()])),
+                match groups.iter_mut().find(|g| g.0 == how) {
+                    Some(group) => group.1.push(song.id.clone()),
+                    None => groups.push((how, vec![song.id.clone()])),
                 }
                 continue;
             };
@@ -292,10 +430,10 @@ impl Job {
             let queries = vec![format!("{link}|{}", song.id)];
             fixes.push(Batch { extra, ..Batch::new(queries, &song.format, song.add_only) });
         }
-        let split = |groups: Vec<(&str, bool, Vec<String>)>| -> Vec<Batch> {
-            let split = |(format, add_only, ids)| {
+        let split = |groups: Vec<Group>| -> Vec<Batch> {
+            let split = |((format, add_only, agreed), ids)| {
                 let queries = batches(ids, 30_000).into_iter();
-                queries.map(move |queries| Batch::new(queries, format, add_only))
+                queries.map(move |queries| Batch { agreed, ..Batch::new(queries, format, add_only) })
             };
             groups.into_iter().flat_map(split).collect()
         };
@@ -379,6 +517,7 @@ impl Job {
                         source: None,
                         format: String::new(),
                         add_only: false,
+                        agreed: false,
                         cause: Arc::default(),
                         ran: Ran::default(),
                     });
@@ -389,6 +528,7 @@ impl Job {
             let song = &mut self.songs[i];
             song.format = batch.format.clone();
             song.add_only = batch.add_only;
+            song.agreed = batch.agreed;
             song.ran = ran;
             // A failed lookup only knows the link; keep the names already shown.
             if song.title.is_empty() || info.title != info.id {
@@ -438,7 +578,7 @@ impl Job {
     /// Ends the run: marks what is unfinished and returns the rows changed.
     pub fn finish(&mut self, outcome: &Outcome) -> Vec<usize> {
         // A download that failed before it could say what it was about.
-        if self.run.is_empty() && matches!(outcome, Outcome::Failed(..) | Outcome::Offline(_)) {
+        if self.run.is_empty() && matches!(outcome, Outcome::Failed(..) | Outcome::Stopped(..)) {
             self.unlisted += 1;
         }
         let mut rows = Vec::new();
@@ -452,11 +592,11 @@ impl Job {
                 Outcome::Completed => State::Failed("The engine reported no result".into()),
                 Outcome::Cancelled => State::Cancelled,
                 Outcome::Failed(why, _) => State::Failed(why.clone()),
-                Outcome::Offline(_) => State::Failed(OFFLINE.into()),
+                Outcome::Stopped(stop, _) => State::Failed(stop.song().into()),
             };
             let format = song.format.clone();
             song.cause = match outcome {
-                Outcome::Failed(_, cause) | Outcome::Offline(cause) => cause.clone(),
+                Outcome::Failed(_, cause) | Outcome::Stopped(_, cause) => cause.clone(),
                 _ => Arc::default(),
             };
             let ran = self.ran_for(&format);
@@ -569,6 +709,13 @@ mod tests {
         let line = r#"@@{"type":"result","id":"u","ok":false,"error":"e","cause":"c"}"#;
         assert!(matches!(parse_line(line), Some(Event::Result { cause, .. }) if cause == "c"));
         assert!(matches!(parse_line(r#"@@{"type":"offline"}"#), Some(Event::Offline { .. })));
+        assert!(matches!(parse_line(r#"@@{"type":"full"}"#), Some(Event::Full { .. })));
+        let line = r#"@@{"type":"artist","query":"q","url":"u"}"#;
+        assert!(matches!(parse_line(line), Some(Event::Artist { query, url }) if query == "q" && url == "u"));
+        assert!(matches!(parse_line(r#"@@{"type":"unreachable"}"#), Some(Event::Unreachable { .. })));
+        let line = r#"@@{"type":"leftout","lists":[{"name":"N","files":1,"gone":2}]}"#;
+        assert!(matches!(parse_line(line), Some(Event::LeftOut { lists })
+            if (lists[0].files, lists[0].gone, lists[0].podcasts) == (1, 2, 0)));
         let line = r#"@@{"type":"songs","songs":[{"id":"u","title":"t","artists":"a"}]}"#;
         assert!(matches!(parse_line(line), Some(Event::Songs { songs }) if songs[0].title == "t"));
     }
@@ -866,6 +1013,73 @@ mod tests {
         assert_eq!(&*job.songs[1].cause, "trace");
         job.start_retry(&["a".into()]);
         assert!(job.songs[0].cause.is_empty());
+    }
+
+    #[test]
+    fn left_out_songs_are_told_by_kind() {
+        let said = |files, podcasts, gone, other| {
+            let name = "Road trip".into();
+            LeftOut { name, files, podcasts, gone, other, albums: 0 }.message()
+        };
+        let albums = |albums, files| {
+            LeftOut { name: "Daft Punk".into(), albums, files, ..Default::default() }.message()
+        };
+        assert_eq!(albums(2, 0).unwrap(), "Daft Punk: 2 albums couldn't be looked up.");
+        assert_eq!(
+            albums(1, 1).unwrap(),
+            "Daft Punk: 1 song was left out. It is a file from a computer. 1 album couldn't be \
+             looked up."
+        );
+        assert_eq!(said(0, 0, 0, 0), None);
+        assert_eq!(
+            said(1, 1, 1, 0).unwrap(),
+            "Road trip: 3 songs were left out. They are files from a computer, podcasts or no \
+             longer on Spotify."
+        );
+        assert_eq!(
+            said(1, 0, 0, 0).unwrap(),
+            "Road trip: 1 song was left out. It is a file from a computer."
+        );
+        assert_eq!(said(0, 1, 0, 0).unwrap(), "Road trip: 1 song was left out. It is a podcast.");
+        assert_eq!(
+            said(0, 0, 2, 0).unwrap(),
+            "Road trip: 2 songs were left out. They are no longer on Spotify."
+        );
+        assert_eq!(
+            said(0, 2, 3, 0).unwrap(),
+            "Road trip: 5 songs were left out. They are podcasts or no longer on Spotify."
+        );
+        // One of them for no known reason: none is claimed.
+        assert_eq!(said(0, 2, 0, 1).unwrap(), "Road trip: 3 songs were left out.");
+    }
+
+    #[test]
+    fn a_full_disk_fails_what_was_not_tried() {
+        let mut job = job();
+        job.result("a", true, false, String::new(), None);
+        job.result("b", false, false, Stop::Full.song().into(), None);
+        // The songs of a batch that was never started.
+        assert_eq!(job.finish(&Outcome::Stopped(Stop::Full, "trace".into())), [2]);
+        assert_eq!(job.songs[2].state, State::Failed(Stop::Full.song().into()));
+        assert_eq!(job.retryable_ids(), ["b", "c"]);
+        // Stopped before anything was listed: it still counts.
+        job.begin();
+        job.finish(&Outcome::Stopped(Stop::Unreachable, "".into()));
+        assert_eq!(job.take_tally().1, 1);
+    }
+
+    #[test]
+    fn a_retry_of_an_agreed_artist_stays_agreed() {
+        let failed = |id: &str| SongInfo { id: id.into(), title: id.into(), artists: String::new() };
+        let mut job = Job::default();
+        let agreed = Batch { agreed: true, ..batch() };
+        job.add_songs(vec![failed("artist")], &agreed);
+        job.add_songs(vec![failed("short")], &batch());
+        job.finish(&Outcome::Cancelled);
+        job.start_retry(&job.retryable_ids());
+        let plan = job.plan(&[0, 1], Path::new("C:/m"));
+        let found: Vec<_> = plan.iter().map(|b| (b.queries[0].as_str(), b.agreed)).collect();
+        assert_eq!(found, [("artist", true), ("short", false)]);
     }
 
     #[test]

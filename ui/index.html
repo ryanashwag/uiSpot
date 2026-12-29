@@ -12,7 +12,7 @@
     <button class="nav" data-screen="downloads">Downloads<span class="working" hidden aria-label="downloading"></span></button>
     <button class="nav" data-screen="spotify">From Spotify</button>
     <button class="nav" data-screen="playlists">Playlists</button>
-    <button class="nav" data-screen="settings">Settings</button>
+    <button class="nav" data-screen="settings">Settings<span class="dot" id="new-dot" hidden><span class="only-read">, a new version is out</span></span></button>
     <div class="foot">
       <div class="where">Saving to <span id="folder-name"></span></div>
       <button class="link" id="open-folder">Open folder</button>
@@ -42,6 +42,19 @@
         <button class="link" id="songs-clear" title="Only tidies this list. Your files stay." hidden>Clear list</button>
       </header>
       <progress id="progress" max="1" value="0" hidden></progress>
+      <div class="ask" id="ask" role="dialog" tabindex="-1" aria-labelledby="ask-title" aria-describedby="ask-line" hidden>
+        <div id="ask-cover" aria-hidden="true"></div>
+        <div class="grow">
+          <h2 id="ask-title"></h2>
+          <div class="muted" id="ask-line" role="status"></div>
+          <div class="line">
+            <button type="button" class="primary" id="ask-yes">Download everything</button>
+            <button type="button" class="primary" id="ask-again">Try again</button>
+            <button type="button" id="ask-no">Cancel</button>
+            <small class="muted" id="ask-more"></small>
+          </div>
+        </div>
+      </div>
       <div class="filter" id="filter" role="group" aria-label="Show" hidden>
         <button type="button" id="show-all" aria-pressed="true">All</button>
         <button type="button" id="show-failed" aria-pressed="false">Failed</button>
@@ -194,6 +207,10 @@
           <input type="checkbox" role="switch" id="notify" data-setting="notify">
         </div>
         <div class="setting">
+          <div><label for="newversions">Tell me about new versions</label><small>Asks GitHub when uiSpot opens. Nothing is installed by itself.</small></div>
+          <input type="checkbox" role="switch" id="newversions" data-setting="newversions">
+        </div>
+        <div class="setting">
           <div>About uiSpot<small id="update-status"></small></div>
           <button id="update">Update</button>
         </div>
@@ -208,6 +225,11 @@
       <div id="detail" role="alert"></div>
       <button type="button" id="copy-details" hidden>Copy details</button>
       <button id="dismiss" aria-label="Dismiss message">✕</button>
+    </div>
+    <div class="message" id="new-version" hidden>
+      <div class="new-text"><b id="new-title"></b> <span id="new-have"></span></div>
+      <button type="button" class="primary" id="new-get">Get it</button>
+      <button type="button" id="new-close" aria-label="Dismiss new version notice">✕</button>
     </div>
   </main>
 </body>

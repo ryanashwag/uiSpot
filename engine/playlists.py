@@ -7,6 +7,7 @@ so "have" means exactly "a download would skip this song".
 import sys
 from pathlib import Path
 
+import left_out
 from shortlinks import BAD
 
 
@@ -33,12 +34,17 @@ def list_playlist(engine, url: str, out_dir: str, fmt: str, preset: str) -> int:
     remember(Playlist)
     remember(Album)
 
-    songs, failures = engine.look_up([url])
-    if not found or not songs:
+    lists = []  # what the list has that cannot be downloaded
+    songs, failures = engine.look_up([url], lists=lists)
+    # A list of nothing but such songs, or an empty one, is read all the same.
+    if not found or failures:
         why = failures[0][1] if failures else ""
-        clear = why in (engine.OFFLINE, BAD)
-        engine.emit(type="error", text=why if clear else "Could not read this playlist. Is it public?")
+        clear = why in (engine.OFFLINE, engine.PRIVATE, engine.AN_ARTIST, BAD)
+        text = why if clear else "Could not read this playlist. Try again later."
+        engine.emit(type="error", text=text)
         return 1
+    if lists:
+        engine.emit(type="leftout", lists=lists)
 
     out = Path(out_dir).resolve()
     files = engine.place_songs(songs, preset, out, fmt, DOWNLOADER_OPTIONS)
@@ -55,7 +61,7 @@ def list_playlist(engine, url: str, out_dir: str, fmt: str, preset: str) -> int:
 
     cover = ""
     # Albums have no picture of their own; their songs carry it.
-    address = found.get("cover_url") or songs[0].cover_url
+    address = found.get("cover_url") or (songs[0].cover_url if songs else "")
     if address:
         try:
             cover = str(engine.Covers()._fetch(address).resolve())

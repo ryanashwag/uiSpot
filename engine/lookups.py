@@ -139,5 +139,8 @@ def describe(engine, links: list[str]) -> int:
                 cover = str(covers._fetch(address).resolve())
             except Exception as exc:  # a missing picture is not worth failing for
                 print(f"Cover art failed: {exc}", file=sys.stderr)
-        engine.emit(type="described", url=link, name=name, detail=detail, cover=cover)
+        # The kind and address tell the app that a short link leads to an artist.
+        more = {"name": name, "detail": detail, "cover": cover, "kind": kind}
+        more["address"] = f"https://open.spotify.com/{kind}/{key}"
+        engine.emit(type="described", url=link, **more)
     return 0

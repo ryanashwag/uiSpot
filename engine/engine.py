@@ -8,6 +8,7 @@ import asyncio
 import contextvars
 import copy
 import ctypes
+import errno
 import hashlib
 import json
 import msvcrt
@@ -23,6 +24,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
+import artists
+import disk
+import left_out
 import light_imports  # noqa: F401  before anything from spotDL
 from shortlinks import BadLink, resolve
 from spotify_speed import Prefetch, data_file, share_lookups, speed_up_lookups
@@ -33,6 +37,15 @@ _lock = threading.Lock()
 
 OFFLINE = "Could not reach Spotify. Check your internet connection."
 REFUSED = "The YouTube download failed. It may be refusing this connection for now; try Retry."
+# The next ones are said by src/job.rs too.
+STOPPED = {
+    "full": "The disk is full. Make some room, then press Retry.",
+    "unreachable": "Your music folder can't be reached. Is the drive plugged in?",
+}
+PRIVATE = "This playlist can't be opened. If it is private, make it public in Spotify first."
+AN_ARTIST = "That link is an artist, not a playlist or album."
+# Every way spotDL reads a query as an artist, whose every song it would fetch.
+ARTIST = re.compile(r"open\.spotify\.com/(?:intl-[\w-]+/)?artist/|spotify:artist:|artist:", re.I)
 # YouTube's refusals come and go, so a failed download is worth repeating.
 ATTEMPTS = 3
 # Songs worked on at once. Fewer of them use YouTube at the same time, see
@@ -110,9 +123,11 @@ class Pulse:
 class Why(str):
     """A message that also remembers the technical cause behind it."""
 
-    def __new__(cls, message: str, cause: str = ""):
+    def __new__(cls, message: str, cause: str = "", full: bool = False):
         self = super().__new__(cls, message)
         self.cause = cause
+        self.full = full  # the disk has no room left
+        self.artist = ""  # the link, if this query turned out to be an artist
         return self
 
 
@@ -166,7 +181,8 @@ class ErrorLog(list):
         if mine is not None:
             # spotDL adds to the list while it handles the error, so this is it.
             error = sys.exc_info()[1]
-            mine.append(Why(str(item), describe_error(error) if error else str(item)))
+            cause = describe_error(error) if error else str(item)
+            mine.append(Why(str(item), cause, disk.is_full(error)))
 
 
 def last_answer(errors: list) -> str:
@@ -533,7 +549,9 @@ def keep_work_inside(staging: Path):
 
     def temp_path():
         raw = staging / "raw"
-        raw.mkdir(parents=True, exist_ok=True)
+        # Not its parents: a job folder that is gone must not be made anew, or
+        # nobody would notice that the drive or the folder went away.
+        raw.mkdir(exist_ok=True)
         return raw
 
     provider_module.get_temp_path = temp_path
@@ -581,8 +599,11 @@ def search_once(downloader):
 
 
 def lookup_error(exc: BaseException) -> str:
-    """Tells a missing connection from a lookup that Spotify could not answer."""
+    """Tells a missing connection, or a playlist that is not there, from a lookup
+    that Spotify could not answer."""
     while exc is not None:
+        if isinstance(exc, left_out.NoPlaylist):
+            return PRIVATE
         # The names requests and spotapi use when nothing could be reached.
         if type(exc).__name__ in ("RequestError", "ConnectionError", "ProxyError", "ConnectTimeout"):
             return OFFLINE
@@ -590,18 +611,26 @@ def lookup_error(exc: BaseException) -> str:
     return "Could not look this up on Spotify."
 
 
-def look_up_one(query: str):
-    """Returns (songs, message if the lookup failed)."""
+def look_up_one(query: str, agreed: bool = False):
+    """Returns (songs, message if the lookup failed). `agreed`: the user said yes
+    to every song of an artist; without that an artist is not looked up at all."""
     from spotdl.utils.search import get_simple_songs, reinit_song
 
     try:
-        found = get_simple_songs([resolve(query)])
+        link = resolve(query)
+        if not agreed and ARTIST.search(link):
+            why = Why(AN_ARTIST)
+            why.artist = link
+            return [], why
+        found = get_simple_songs([link])
     except BadLink as exc:
         return [], str(exc)
     except Exception as exc:
         traceback.print_exc()
         return [], Why(lookup_error(exc), describe_error(exc))
     if not found:
+        if (left_out.noted() or {}).get("read"):
+            return [], ""  # an empty list, or one of nothing but songs left out
         return [], "Nothing found for that link or name."
     songs, message, cause = [], "", ""
     for song in found:
@@ -620,13 +649,21 @@ def look_up_one(query: str):
     return songs, message
 
 
-def look_up(queries: list[str]):
-    """Returns (songs without repeats, [(query, message)] for failed lookups)."""
+def look_up(queries: list[str], agreed: bool = False, lists: list | None = None):
+    """Returns (songs without repeats, [(query, message)] for failed lookups).
+    What a list had that cannot be downloaded is added to `lists`."""
     queries = list(dict.fromkeys(queries))
     songs = {}
     failures = []
+
+    def one(query):
+        with left_out.noting() as noted:
+            return (*look_up_one(query, agreed), noted)
+
     with ThreadPoolExecutor(4) as pool:
-        for query, (found, message) in zip(queries, pool.map(look_up_one, queries)):
+        for query, (found, message, noted) in zip(queries, pool.map(one, queries)):
+            if lists is not None and left_out.anything(noted):
+                lists.append(noted)
             if message:
                 # "audio link|Spotify link" picks the audio; the song is the second part.
                 wanted = query.rpartition("|")[2] if "|http" in query else query
@@ -654,6 +691,7 @@ def start_spotdl(queries: list[str] = ()):
 
     SpotifyClient.init(**SPOTIFY_OPTIONS)
     share_lookups(SpotifyClient(), prefetch)
+    left_out.watch()
     # spotDL would rather use a deno that it once downloaded itself.
     import spotdl.providers.audio.base as provider_module
 
@@ -798,6 +836,7 @@ def download(
     overwrite: bool = False,
     fix: bool = False,
     replace: str | None = None,
+    agreed: bool = False,
 ) -> int:
     start_spotdl(queries)
 
@@ -831,6 +870,8 @@ def download(
         downloader_module.AudioProvider, fmt, data_file("youtube.json")
     )
     downloader_module.AudioProvider = handlers.take
+    # Before keep_sound, which would convert a second time on a full disk.
+    downloader_module.async_convert = disk_checked(downloader_module.async_convert)
     if bitrate == "auto":
         downloader_module.async_convert = handlers.keep_sound(downloader_module.async_convert)
     warm_up(downloader)
@@ -838,16 +879,36 @@ def download(
 
     pulse = Pulse()
     pulse.show("lookup", type="status", text="Looking up songs…")
-    songs, failures = look_up(queries)
+    artists.watch(
+        lambda number, total: pulse.show(
+            "lookup", type="status", text=f"Looking up album {number} of {total}…"
+        )
+    )
+    lists = []  # what each list had that cannot be downloaded
+    songs, failures = look_up(queries, agreed, lists)
     pulse.stop("lookup")
+    # An artist nobody said yes to is asked about by the app, and is no failure.
+    for query, message in failures:
+        if link := getattr(message, "artist", ""):
+            emit(type="artist", query=query, url=link)
+    asked = len(failures)
+    failures = [(q, message) for q, message in failures if not getattr(message, "artist", "")]
+    asked -= len(failures)
     # Nothing at all could be asked: say only that, so that the app can wait
     # for the connection instead of listing failures.
     if not songs and failures and all(message == OFFLINE for _, message in failures):
         emit(type="offline", **caused(getattr(failures[0][1], "cause", "")))
         return 1
+    if lists:
+        emit(type="leftout", lists=lists)
     if not songs and not failures:
-        emit(type="error", text="Nothing found for that link or name.")
-        return 1
+        if not (lists or asked):
+            emit(type="error", text="Nothing found for that link or name.")
+            return 1
+        if lists:
+            emit(type="songs", songs=[])  # takes away the row of an earlier failure
+        emit(type="done", ok=0, failed=0)
+        return 0
 
     lyrics_meanwhile(downloader)
     search_once(downloader)
@@ -909,6 +970,30 @@ def download(
     downloader.progress_handler.web_ui = True
     downloader.errors = ErrorLog()
 
+    stopped = []  # "full" or "unreachable": why nothing more is to be tried
+
+    def stop_if_trouble(full: bool) -> str:
+        """Notes whether the disk or the folder is why something just failed."""
+        if not stopped:
+            if full:
+                stopped.append("full")
+            elif not work.is_dir():
+                stopped.append("unreachable")
+        return stopped[0] if stopped else ""
+
+    search_and_download = downloader.async_search_and_download
+
+    async def unless_stopped(song):
+        # Here the song has its turn; spotDL schedules all of them at once.
+        if stopped:
+            return song, None
+        done = await search_and_download(song)
+        if done[1] is None:
+            # Noted before the turn is given up, so that the next one sees it.
+            stop_if_trouble(any(error.full for error in _song_errors.get() or []))
+        return done
+
+    downloader.async_search_and_download = unless_stopped
     original = downloader.pool_download
 
     async def pool_download(song):
@@ -926,15 +1011,19 @@ def download(
                 done_song, result = await original(song)
             except Exception as exc:
                 done_song, result = song, None
-                mine.append(Why(named(exc), describe_error(exc)))
+                mine.append(Why(named(exc), describe_error(exc), disk.is_full(exc)))
             finally:
                 handlers.give_back()
+            if result is None and stop_if_trouble(any(e.full for e in mine)):
+                break
             if result is not None or not any("YT-DLP download error" in e for e in mine):
                 break
             if handlers.gate.gave_up():
                 break
             if attempt < ATTEMPTS:
                 await asyncio.sleep(max(3 * attempt, handlers.gate.rest()))
+                if stopped:  # meanwhile another song found out
+                    break
 
         if result is not None:
             result = Path(result).resolve()
@@ -944,12 +1033,16 @@ def download(
             if fix and message == REFUSED and "youtu" not in queries[0].split("|")[0]:
                 message = "The download from that link failed."
             cause = last_answer(mine) if mine else "spotDL made no file and gave no reason."
+            if stopped:
+                message = STOPPED[stopped[0]]
+                cause = cause if mine else ""  # it was not even tried
             report(song_id, False, error=message, cause=cause)
             return done_song, None
         try:
             final.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            message = f"Could not create the folder: {exc.strerror}"
+            why = stop_if_trouble(disk.is_full(exc))
+            message = STOPPED.get(why) or f"Could not create the folder: {exc.strerror}"
             report(song_id, False, error=message, cause=describe_error(exc))
             return done_song, None
         try:
@@ -970,7 +1063,8 @@ def download(
                     print(f"Could not remove {old}: {exc}", file=sys.stderr)
             report(song_id, True, skipped=not moved)
         except OSError as exc:
-            message = f"Could not save the file: {exc.strerror}"
+            why = stop_if_trouble(disk.is_full(exc))
+            message = STOPPED.get(why) or f"Could not save the file: {exc.strerror}"
             report(song_id, False, error=message, cause=describe_error(exc))
         return done_song, final
 
@@ -981,13 +1075,52 @@ def download(
     try:
         downloader.download_multiple_songs(songs)
         for song in songs:
-            report(song.url, False, error="The download failed.")
+            report(song.url, False, error=STOPPED[stopped[0]] if stopped else "The download failed.")
     finally:
         covers.finish()
 
     ok = sum(outcome.values())
+    if stopped:  # instead of "done", which would give another reason
+        emit(type=stopped[0])
+        return 1
     emit(type="done", ok=ok, failed=len(outcome) - ok)
     return 0 if ok == len(outcome) else 1
+
+
+def disk_checked(convert):
+    """Wraps spotDL's converter. It only returns ffmpeg's words, and puts them in
+    a file that the error then names; a full disk has to be raised as one."""
+
+    async def converter(input_file, output_file, **options):
+        done = await convert(input_file, output_file, **options)
+        if not done[0] and disk.said_full((done[1] or {}).get("error")):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return done
+
+    return converter
+
+
+def count(queries: list[str]) -> int:
+    """For the question about an artist: the name and picture, then how much
+    there is. No album is opened."""
+    import lookups
+
+    engine = sys.modules[__name__]
+    if lookups.describe(engine, queries):
+        emit(type="offline")
+        return 1
+    try:
+        kind, key = resolve(queries[0]).split("/")[-2:]
+        if kind == "artist":
+            found = artists.releases(key)
+            emit(type="count", releases=len(found), songs=sum(tracks for _, tracks in found))
+    except Exception as exc:
+        traceback.print_exc()
+        offline = lookup_error(exc) == OFFLINE
+        # Without a number the question is still a good one.
+        emit(type="offline" if offline else "uncounted")
+        return 1
+    return 0
 
 
 def main() -> int:
@@ -1013,13 +1146,17 @@ def main() -> int:
     parser.add_argument("--search", action="store_true")
     # Names and pictures of the links given, see lookups.py.
     parser.add_argument("--describe", action="store_true")
+    # How many releases and songs an artist has, without downloading.
+    parser.add_argument("--count", action="store_true")
+    # The user said yes to downloading every song of the artist.
+    parser.add_argument("--agreed-artist", action="store_true")
     # The query is a song title; reports its Spotify link instead of downloading.
     parser.add_argument("--match", action="store_true")
     parser.add_argument("--artist", default="")
     parser.add_argument("--album", default="")
     parser.add_argument("--seconds", type=int, default=0)
     args = parser.parse_args()
-    asking = args.candidates or args.match or args.search or args.describe
+    asking = args.candidates or args.match or args.search or args.describe or args.count
     if not asking and not (args.out and args.staging):
         parser.error("--out and --staging are required")
 
@@ -1040,6 +1177,8 @@ def main() -> int:
             if args.search:
                 return lookups.search(engine, args.query[0])
             return lookups.describe(engine, args.query)
+        if args.count:
+            return count(args.query)
         if args.list_only:
             from playlists import list_playlist
 
@@ -1057,10 +1196,16 @@ def main() -> int:
             args.overwrite,
             args.fix,
             args.replace,
+            args.agreed_artist,
         )
     except BaseException as exc:  # report everything to the window
         traceback.print_exc()
-        emit(type="error", text=named(exc), **caused(describe_error(exc)))
+        if disk.is_full(exc):
+            emit(type="full", **caused(describe_error(exc)))
+        elif args.staging and not Path(args.staging).parent.is_dir():
+            emit(type="unreachable", **caused(describe_error(exc)))
+        else:
+            emit(type="error", text=named(exc), **caused(describe_error(exc)))
         return 1
 
 

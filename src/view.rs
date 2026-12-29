@@ -7,6 +7,7 @@ use std::thread;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::ask;
 use crate::job::{Song, State};
 use crate::report::Failure;
 use crate::taskbar::{Shown, Taskbar};
@@ -81,6 +82,8 @@ pub struct Card {
     pub info: String,
     pub has_new: bool,
     pub checking: bool,
+    /// `info` says what is wrong with it, which may take more than a line.
+    pub problem: bool,
     pub cover: Option<String>,
     /// Changes when the picture file is replaced.
     pub version: u64,
@@ -143,6 +146,9 @@ pub struct View {
     pub status: String,
     pub summary: String,
     pub detail: String,
+    /// An ordinary message, shown when there is no other. It never takes the
+    /// place of a failure.
+    pub note: String,
     /// The latest failure put in `detail`, with what is behind it.
     #[serde(skip)]
     pub failure: Option<Failure>,
@@ -158,9 +164,26 @@ pub struct View {
     pub job: u64,
     /// The latest job that was a new download the user started, not a retry or fix.
     pub asked_job: u64,
-    /// The queue was paused for want of internet, and nothing has started since.
+    /// The queue was paused for want of internet, disk space or the save folder,
+    /// and nothing has started since.
     #[serde(skip)]
-    pub offline: bool,
+    pub stopped: bool,
+    /// The artist being asked about.
+    pub ask: Option<ask::Card>,
+    /// This copy's version.
+    pub version: String,
+    /// The newer version GitHub told of, or empty.
+    #[serde(skip)]
+    pub found_version: String,
+    /// The one whose notice was closed.
+    #[serde(skip)]
+    pub seen_version: String,
+    /// Whether to tell about new versions.
+    pub tell_new: bool,
+    /// The newer version to show by Settings, or empty.
+    pub newer: String,
+    /// Whether the notice about it is up.
+    pub notice: bool,
     /// Whether to say when downloads finish.
     pub notify: bool,
     pub cancelling: bool,
@@ -185,15 +208,32 @@ impl View {
         self.failures += 1;
     }
 
+    /// Adds a line to the ordinary message, unless it is there.
+    pub fn add_note(&mut self, line: &str) {
+        if !self.note.lines().any(|said| said == line) {
+            if !self.note.is_empty() {
+                self.note.push('\n');
+            }
+            self.note.push_str(line);
+        }
+    }
+
     /// The failure with this number, if it is still the one in the bar.
     pub fn failure_numbered(&self, number: u64) -> Option<&Failure> {
         self.failure.as_ref().filter(|_| number != 0 && number == self.copyable)
     }
 
-    /// Any other message set since takes the button away.
-    fn offer_copy(&mut self) {
+    /// What follows from the rest, worked out after every change.
+    fn settle(&mut self) {
+        // Any other message set since takes the button away.
         let shown = |f: &Failure| f.message == self.detail && !self.detail.is_empty();
         self.copyable = if self.failure.as_ref().is_some_and(shown) { self.failures } else { 0 };
+        self.newer = if self.tell_new { self.found_version.clone() } else { String::new() };
+        // Messages come first: the notice waits until there is none.
+        self.notice = !self.newer.is_empty()
+            && self.newer != self.seen_version
+            && self.detail.is_empty()
+            && self.note.is_empty();
     }
 }
 
@@ -279,7 +319,7 @@ impl Ui {
     pub fn update<T>(&self, f: impl FnOnce(&mut View) -> T) -> T {
         let mut screen = self.screen.lock().unwrap();
         let out = f(&mut screen.view);
-        screen.view.offer_copy();
+        screen.view.settle();
         let _ = self.events.send(Event::View(Box::new(screen.view.clone())));
         out
     }
@@ -389,18 +429,53 @@ mod tests {
         let mut view = View::default();
         let failure = Failure { message: "A: no".into(), ..Default::default() };
         view.show_failure(failure.clone());
-        view.offer_copy();
+        view.settle();
         let first = view.copyable;
         // Another song fails in the very same words.
         view.show_failure(failure);
-        view.offer_copy();
+        view.settle();
         assert!(first != 0 && view.copyable != first);
         assert!(view.failure_numbered(first).is_none());
         assert!(view.failure_numbered(view.copyable).is_some());
 
         view.detail = "Something else".into();
-        view.offer_copy();
+        view.settle();
         assert_eq!(view.copyable, 0);
         assert!(view.failure_numbered(0).is_none());
+    }
+
+    #[test]
+    fn the_notice_gives_way_to_messages() {
+        let mut view = View { tell_new: true, ..Default::default() };
+        view.settle();
+        assert!(!view.notice && view.newer.is_empty());
+        view.found_version = "0.3.0".into();
+        view.settle();
+        assert!(view.notice && view.newer == "0.3.0");
+
+        // A failure or another message is never covered or replaced.
+        view.show_failure(Failure { message: "A: no".into(), ..Default::default() });
+        view.settle();
+        assert!(!view.notice && view.detail == "A: no" && view.copyable != 0);
+        view.detail.clear();
+        view.add_note("Road trip: 1 song was left out.");
+        view.add_note("Road trip: 1 song was left out.");
+        view.settle();
+        assert!(!view.notice && view.note.lines().count() == 1);
+        view.note.clear();
+        view.settle();
+        assert!(view.notice);
+
+        // Closed: not again for this version, but still shown by Settings.
+        view.seen_version = "0.3.0".into();
+        view.settle();
+        assert!(!view.notice && view.newer == "0.3.0");
+        view.found_version = "0.4.0".into();
+        view.settle();
+        assert!(view.notice);
+        // Switched off.
+        view.tell_new = false;
+        view.settle();
+        assert!(!view.notice && view.newer.is_empty());
     }
 }

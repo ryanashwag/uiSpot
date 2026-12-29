@@ -11,6 +11,7 @@ use serde::Deserialize;
 use tauri::{AppHandle, Manager};
 
 use crate::engine::{ask, Control};
+use crate::links;
 use crate::view::Ui;
 use crate::{engine_exe, App};
 
@@ -26,6 +27,11 @@ enum Event {
         detail: String,
         #[serde(default)]
         cover: String,
+        #[serde(default)]
+        kind: String,
+        /// The plain link, which differs from `url` for a short one.
+        #[serde(default)]
+        address: String,
     },
 }
 
@@ -79,10 +85,24 @@ fn work(handle: &AppHandle) {
             (urls, state.control.clone())
         };
         let late = run(engine_exe(), &urls, &control, |event| {
-            let Event::Described { url, name, detail, cover } = event;
-            let mut turns = app.turns.lock().unwrap();
-            turns.queue.describe(&url, &name, &detail, (!cover.is_empty()).then_some(cover));
-            app.publish(&ui, &turns);
+            let Event::Described { url, name, detail, cover, kind, address } = event;
+            let asked = {
+                let mut turns = app.turns.lock().unwrap();
+                turns.queue.describe(&url, &name, &detail, (!cover.is_empty()).then_some(cover));
+                // A short link that leads to an artist leaves the queue and is
+                // asked about, unless the user agreed to it already.
+                let artist = kind == "artist" && links::kind(&url) != "Artist";
+                let item = artist.then(|| turns.queue.take_unagreed(&url)).flatten();
+                if let Some(item) = &item {
+                    let link = if address.is_empty() { &item.url } else { &address };
+                    app.ask_about(&ui, &mut turns, link, Some(item));
+                }
+                app.publish(&ui, &turns);
+                item.is_some()
+            };
+            if asked {
+                app.asker.kick(handle, false);
+            }
         });
         // A stopped run has not answered for links added since. One that took too
         // long has, or it would be tried again for ever.

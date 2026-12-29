@@ -230,8 +230,10 @@ function emptyBox() {
 }
 
 function taken(answer) {
+  const inBox = document.activeElement === $("query");
   if (answer.clear) emptyBox();
   if (answer.announce) announce(answer.announce);
+  if (answer.asking && inBox) focusAsk();
 }
 
 function closeSearch() {
@@ -328,6 +330,56 @@ $("download-form").addEventListener("focusout", (e) => {
   if (e.relatedTarget && !$("download-form").contains(e.relatedTarget)) closeSearch();
 });
 
+// ---- The question before an artist is downloaded
+
+// The question whose picture is showing.
+let drawnAsk = { number: 0, cover: null, since: 0 };
+
+// The card itself and none of its buttons: Enter, pressed for the next link,
+// must not say yes to every song of an artist.
+function focusAsk() {
+  if ($("ask").offsetParent) $("ask").focus();
+}
+
+function drawAsk() {
+  const card = view.ask;
+  const held = $("ask").contains(document.activeElement);
+  const fresh = Boolean(card) && card.number !== drawnAsk.number;
+  $("ask").hidden = !card;
+  if (card) {
+    if (fresh || card.cover !== drawnAsk.cover) $("ask-cover").replaceChildren(art(card.cover));
+    const title = `Download everything by ${card.name || "this artist"}?`;
+    if ($("ask-title").textContent !== title) $("ask-title").textContent = title;
+    if ($("ask-line").textContent !== card.line) $("ask-line").textContent = card.line;
+    $("ask-line").hidden = !card.line;
+    $("ask-yes").textContent = view.busy ? "Add everything" : "Download everything";
+    $("ask-yes").hidden = card.offline;
+    $("ask-again").hidden = !card.offline;
+    $("ask-more").textContent = card.more;
+  }
+  const since = fresh ? performance.now() : drawnAsk.since;
+  drawnAsk = { number: card?.number ?? 0, cover: card?.cover ?? null, since };
+  // The keyboard moves on only from the card before it, or from a button that is gone.
+  if (held && !card) $("query").focus();
+  else if (held && (fresh || document.activeElement.hidden)) focusAsk();
+}
+
+async function answer(yes) {
+  // The second click of a double click is not meant for the question after it.
+  if (!view.ask || performance.now() - drawnAsk.since < 600) return;
+  taken(await invoke("ask_answer", { number: view.ask.number, yes }));
+}
+
+$("ask-yes").addEventListener("click", () => answer(true));
+$("ask-no").addEventListener("click", () => answer(false));
+$("ask-again").addEventListener("click", () => invoke("ask_again", { number: view.ask.number }));
+$("ask").addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  e.preventDefault();
+  e.stopPropagation();
+  answer(false);
+});
+
 // ---- Up next
 
 let queue = { items: [], paused: false };
@@ -418,7 +470,7 @@ function drawLists() {
     const node = el("li", "tile");
     const name = el("div", "name", card.name);
     name.title = card.name;
-    const state = el("div", "state" + (card.hasNew ? " new" : ""), card.info);
+    const state = el("div", "state" + (card.hasNew ? " new" : card.problem ? " problem" : ""), card.info);
     state.title = card.info;
     const sync = button("Sync", `Sync ${card.name}`, async () => {
       if (await invoke("list_sync", { url: card.url })) show("downloads");
@@ -558,6 +610,7 @@ function draw(next) {
 
   for (const id of ["format", "quality", "name", "theme", "scale"]) $(id).value = view[id];
   for (const id of ["lyrics", "overwrite", "notify"]) $(id).checked = view[id];
+  $("newversions").checked = view.tellNew;
   const original = view.format === "original";
   $("format").title = original ? "Keeps YouTube's sound as it is, in an m4a file" : "";
   $("example").textContent = `Example: ${EXAMPLES[view.name]}.${original ? "m4a" : view.format}`;
@@ -627,15 +680,32 @@ function draw(next) {
 
   $("settings-error").textContent = view.settingsError;
   $("busy-note").hidden = !busy;
-  $("update").disabled = busy;
-  $("update").textContent = view.updateReady ? "Install update" : view.localUpdates ? "Update" : "Get updates";
+  // Opening the download page does not disturb a download.
+  const out = view.newer ? `uiSpot ${view.newer} is out. You have ${view.version}.` : "";
+  $("update").disabled = busy && !view.newer;
+  $("update").textContent = view.newer
+    ? "Get it"
+    : view.updateReady ? "Install update" : view.localUpdates ? "Update" : "Get updates";
   $("update").classList.toggle("primary", view.updateReady);
-  $("update-status").textContent = view.updateStatus;
+  $("update-status").textContent = view.updateStatus || out;
+  $("new-dot").hidden = !view.newer;
 
-  $("message").hidden = !view.detail;
-  if ($("detail").textContent !== view.detail) $("detail").textContent = view.detail;
+  // The ordinary message waits behind any other, and the notice behind both.
+  const message = view.detail || view.note;
+  $("message").hidden = !message;
+  if ($("detail").textContent !== message) $("detail").textContent = message;
   if (before?.detail !== view.detail || before.copyable !== view.copyable) resetCopy();
   $("copy-details").hidden = !view.copyable;
+  const held = $("new-version").contains(document.activeElement);
+  $("new-version").hidden = !view.notice;
+  if (view.notice) {
+    $("new-title").textContent = `uiSpot ${view.newer} is out.`;
+    $("new-have").textContent = `You have ${view.version}.`;
+    if (!before?.notice) announce(out);
+  } else if (held) {
+    $("query").focus();
+  }
+  drawAsk();
 }
 
 function show(name) {
@@ -701,7 +771,11 @@ $("songs-clear").addEventListener("click", async () => {
 });
 // Names the job it was pressed for, so a late one cannot stop the next.
 $("cancel").addEventListener("click", () => invoke("cancel", { job: view.job }));
-$("update").addEventListener("click", () => invoke(view.updateReady ? "install_update" : "update"));
+$("update").addEventListener("click", () => {
+  invoke(view.newer ? "get_new_version" : view.updateReady ? "install_update" : "update");
+});
+$("new-get").addEventListener("click", () => invoke("get_new_version"));
+$("new-close").addEventListener("click", () => invoke("dismiss_version"));
 $("found-download").addEventListener("click", async () => {
   if (await invoke("spotify_download")) show("downloads");
 });

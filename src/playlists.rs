@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{Control, CREATE_NO_WINDOW};
-use crate::job;
+use crate::job::{self, LeftOut};
 use crate::view::{Card, Ui};
 use crate::{data_dir, engine_exe, file_type, files, links, App};
 
@@ -58,6 +58,9 @@ struct Found {
     songs: Vec<ListSong>,
     #[serde(default)]
     text: String,
+    /// Songs the list has that cannot be downloaded.
+    #[serde(default)]
+    lists: Vec<LeftOut>,
 }
 
 /// One song in a saved list.
@@ -333,6 +336,7 @@ fn show(ui: &Ui, state: &State) {
         .iter()
         .map(|p| {
             let checking = state.checking.as_ref() == Some(&p.url);
+            let problem = !checking && state.errors.contains_key(&p.url);
             let (mut info, has_new) = describe(p, &key, state.errors.get(&p.url));
             if checking {
                 info = "Checking…".into();
@@ -345,6 +349,7 @@ fn show(ui: &Ui, state: &State) {
                 info,
                 has_new: has_new && !checking,
                 checking,
+                problem,
                 cover: p.cover.as_ref().map(|c| c.display().to_string()),
                 version: p.cover.as_deref().map_or(0, modified),
             }
@@ -408,13 +413,22 @@ fn look_up(url: &str, place: &Where, state: &Mutex<State>) -> Result<Found, Stri
 }
 
 fn read_answer(output: &[u8]) -> Result<Found, String> {
+    let mut left_out = Vec::new();
     let found = output
         .lines()
         .map_while(Result::ok)
         .filter_map(|line| serde_json::from_str::<Found>(line.trim_end().strip_prefix("@@")?).ok())
-        .find(|f| f.kind == "playlist" || f.kind == "error");
+        .find_map(|mut found| {
+            if found.kind == "leftout" {
+                left_out.append(&mut found.lists);
+            }
+            (found.kind == "playlist" || found.kind == "error").then_some(found)
+        });
     match found {
-        Some(found) if found.kind == "playlist" => Ok(found),
+        Some(mut found) if found.kind == "playlist" => {
+            found.lists = left_out;
+            Ok(found)
+        }
         Some(error) => Err(error.text),
         None => Err("The check failed".into()),
     }
@@ -457,6 +471,13 @@ fn next_check(ui: &Ui, state: &Arc<Mutex<State>>) {
                     state.checking = None;
                     match answer {
                         Ok(found) => {
+                            // Said once, when the list is first read.
+                            let first = |p: &Playlist| p.url == url && p.total.is_none();
+                            if state.library.playlists.iter().any(first) {
+                                for line in found.lists.iter().filter_map(LeftOut::message) {
+                                    ui.update(|view| view.add_note(&line));
+                                }
+                            }
                             apply(&mut state.library, &url, &found, &place.key());
                             save(&ui, &state.library);
                         }
@@ -539,5 +560,13 @@ mod tests {
         assert_eq!(describe(playlist, "other", None).0, "2 songs · Not checked");
         assert_eq!(read_answer(b"@@{\"type\":\"error\",\"text\":\"why\"}").err().unwrap(), "why");
         assert!(read_answer(b"crash").is_err());
+        let left = br#"@@{"type":"leftout","lists":[{"name":"N","podcasts":1}]}
+@@{"type":"playlist","name":"N","songs":[]}
+"#;
+        let found = read_answer(left).unwrap();
+        assert_eq!(found.lists[0].message().unwrap(), "N: 1 song was left out. It is a podcast.");
+        // A list of nothing but those has no songs, and none that are new.
+        apply(&mut library, url, &found, "k");
+        assert_eq!(describe(&library.playlists[0], "k", None), ("0 songs · Up to date".into(), false));
     }
 }

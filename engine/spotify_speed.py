@@ -6,6 +6,7 @@ time, to find the hash that names the query. Here the sign-in is shared and kept
 for the next run, and the hashes are known from the start.
 """
 
+import copy
 import json
 import os
 import re
@@ -17,6 +18,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 API = "https://api-partner.spotify.com/pathfinder/v1/query"
+# The full lists of an artist's releases are asked for here.
+API_2 = "https://api-partner.spotify.com/pathfinder/v2/query"
 CHUNKS = "https://open.spotifycdn.com/cdn/build/web-player/"
 # What Spotify's web player used in December 2026, so a first run need not
 # download all its scripts. Refused hashes are replaced at once.
@@ -26,6 +29,9 @@ KNOWN = {
     "getAlbum": "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f",
     "queryArtistOverview": "eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7",
     "fetchPlaylist": "5c94045b048151be305a86df3e5c339309cbe07082e2f7975dbf14b055b06e6b",
+    "queryArtistDiscographyAlbums": "5e07d323febb57b4a56a42abbf781490e58764aa45feb6e3dc0591564fc56599",
+    "queryArtistDiscographySingles": "5e07d323febb57b4a56a42abbf781490e58764aa45feb6e3dc0591564fc56599",
+    "queryArtistDiscographyCompilations": "5e07d323febb57b4a56a42abbf781490e58764aa45feb6e3dc0591564fc56599",
 }
 HASH = re.compile(r'"(\w+)","(?:query|mutation)","([0-9a-f]{64})"')
 HASHES = "spotify-hashes.json"
@@ -168,14 +174,20 @@ def speed_up_lookups():
     def post(self, url, **kwargs):
         response = original_post(self, url, **kwargs)
         # A hash Spotify no longer knows gets an empty 401.
-        if url != API or not (
+        if url not in (API, API_2) or not (
             response.fail or "PersistedQueryNotFound" in str(response.response)
         ):
             return response
 
-        params = dict(kwargs["params"])
-        operation = params["operationName"]
-        extensions = json.loads(params["extensions"])
+        # The query is in the address, or in the body as JSON.
+        if url == API:
+            params = dict(kwargs["params"])
+            operation = params["operationName"]
+            extensions = json.loads(params["extensions"])
+        else:
+            params = copy.deepcopy(kwargs["json"])
+            operation = params["operationName"]
+            extensions = params["extensions"]
         used = extensions["persistedQuery"]["sha256Hash"]
         with lock:
             if hashes.get(operation) == used:
@@ -192,8 +204,10 @@ def speed_up_lookups():
         if fresh == used:
             return response
         extensions["persistedQuery"]["sha256Hash"] = fresh
-        params["extensions"] = json.dumps(extensions)
-        return original_post(self, url, **{**kwargs, "params": params})
+        if url == API:
+            params["extensions"] = json.dumps(extensions)
+            return original_post(self, url, **{**kwargs, "params": params})
+        return original_post(self, url, **{**kwargs, "json": params})
 
     BaseClient._get_auth_vars = get_auth_vars
     BaseClient._auth_rule = auth_rule

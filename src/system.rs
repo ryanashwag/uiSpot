@@ -7,9 +7,17 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, Prefix};
 use std::process::Child;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS};
 use windows_sys::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+use windows_sys::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_AUTHENTICATION,
+    WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+};
 use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -240,6 +248,114 @@ pub fn sha256(data: &[u8]) -> Option<String> {
         )
     };
     (status == 0).then(|| hash.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// A WinHTTP handle, closed when dropped.
+struct Handle(*mut std::ffi::c_void);
+
+impl Handle {
+    fn new(handle: *mut std::ffi::c_void) -> Option<Handle> {
+        (!handle.is_null()).then(|| Handle(handle))
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is open and closed only here.
+        unsafe { WinHttpCloseHandle(self.0) };
+    }
+}
+
+/// The body of a web page, through Windows with its proxy settings. None unless
+/// the server answered 200 with at most `most` bytes within `limit`. No cookies,
+/// no sign-in and no redirects, and nothing is said but that uiSpot asks.
+pub fn get(url: &str, most: usize, limit: Duration) -> Option<Vec<u8>> {
+    let (secure, rest) = match url.split_once("://")? {
+        ("https", rest) => (true, rest),
+        ("http", rest) => (false, rest),
+        _ => return None,
+    };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (host, port) = match host.split_once(':') {
+        Some((host, port)) => (host, port.parse().ok()?),
+        None => (host, if secure { 443 } else { 80 }),
+    };
+    let (host, path) = (wide(host), wide(&format!("/{path}")));
+    let started = Instant::now();
+    let milliseconds = i32::try_from(limit.as_millis()).ok()?;
+    // SAFETY: every pointer is to a null-ended string or to a buffer passed with
+    // its own length, all of which outlive the calls; handles are checked before
+    // use and closed in the reverse order of opening.
+    unsafe {
+        let agent = wide("uiSpot");
+        let session = Handle::new(WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        ))?;
+        // Each is for one step; the caller stops waiting when all take too long.
+        let step = milliseconds;
+        if WinHttpSetTimeouts(session.0, step, step, step, step) == 0 {
+            return None;
+        }
+        let server = Handle::new(WinHttpConnect(session.0, host.as_ptr(), port, 0))?;
+        let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
+        let verb = wide("GET");
+        let request = Handle::new(WinHttpOpenRequest(
+            server.0,
+            verb.as_ptr(),
+            path.as_ptr(),
+            null(),
+            null(),
+            null(),
+            flags,
+        ))?;
+        let off: u32 =
+            WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
+        let set = WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            (&raw const off).cast(),
+            size_of_val(&off) as u32,
+        );
+        if set == 0
+            || WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) == 0
+            || WinHttpReceiveResponse(request.0, null_mut()) == 0
+        {
+            return None;
+        }
+        let mut status = 0u32;
+        let mut size = size_of_val(&status) as u32;
+        let asked = WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&raw mut status).cast(),
+            &mut size,
+            null_mut(),
+        );
+        if asked == 0 || status != 200 {
+            return None;
+        }
+        let mut body = Vec::new();
+        let mut part = [0u8; 8192];
+        loop {
+            let mut read = 0;
+            let room = part.len() as u32;
+            if WinHttpReadData(request.0, part.as_mut_ptr().cast(), room, &mut read) == 0 {
+                return None;
+            }
+            if read == 0 {
+                return Some(body);
+            }
+            body.extend_from_slice(&part[..read as usize]);
+            if body.len() > most || started.elapsed() > limit {
+                return None;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

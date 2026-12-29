@@ -12,7 +12,7 @@ use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 
-use crate::job::Counts;
+use crate::job::{Counts, Stop};
 use crate::system;
 
 /// What Windows knows uiSpot's notifications by. Also in installer/uispot.iss,
@@ -27,8 +27,10 @@ pub struct Over {
     pub counts: Counts,
     /// Downloads that failed before any of their songs were listed.
     pub unlisted: usize,
-    /// The queue now waits for want of internet.
-    pub paused: bool,
+    /// Why the queue now waits, if it does.
+    pub paused: Option<Stop>,
+    /// The disk or the folder stopped the last download, with nothing waiting.
+    pub stopped: Option<Stop>,
     /// The user stopped the last download.
     pub cancelled: bool,
 }
@@ -44,9 +46,11 @@ pub fn notice(over: &Over, enabled: bool, active: bool) -> Option<Notice> {
     if !enabled || active || over.cancelled {
         return None;
     }
-    if over.paused {
-        let body = "Could not reach Spotify. Check your internet connection, then press Start.";
-        return Some(Notice { title: "Downloads paused", body: body.into() });
+    if let Some(stop) = over.paused {
+        return Some(Notice { title: "Downloads paused", body: stop.notice().into() });
+    }
+    if let Some(stop) = over.stopped {
+        return Some(Notice { title: "Downloads stopped", body: stop.song().into() });
     }
     Some(Notice { title: "Downloads finished", body: body(&over.counts, over.unlisted) })
 }
@@ -216,12 +220,23 @@ mod tests {
         assert_eq!(said(&broken), "Nothing was saved. Open uiSpot to see why.");
         let some = Over { unlisted: 2, ..over(3, 0, 0) };
         assert_eq!(said(&some), "3 songs saved, 2 links could not be downloaded");
-        let paused = notice(&Over { paused: true, unlisted: 1, ..over(3, 0, 0) }, true, false);
+        let why = Some(Stop::Offline);
+        let paused = notice(&Over { paused: why, unlisted: 1, ..over(3, 0, 0) }, true, false);
         let paused = paused.unwrap();
         assert_eq!(paused.title, "Downloads paused");
         assert_eq!(
             paused.body,
             "Could not reach Spotify. Check your internet connection, then press Start."
+        );
+        let full = notice(&Over { paused: Some(Stop::Full), ..over(3, 0, 1) }, true, false).unwrap();
+        assert_eq!(
+            (full.title, full.body.as_str()),
+            ("Downloads paused", "The disk is full. Make some room, then press Start.")
+        );
+        let full = notice(&Over { stopped: Some(Stop::Full), ..over(3, 0, 1) }, true, false).unwrap();
+        assert_eq!(
+            (full.title, full.body.as_str()),
+            ("Downloads stopped", "The disk is full. Make some room, then press Retry.")
         );
     }
 

@@ -23,6 +23,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import disk
+
 # YouTube clients to try in turn. The first two offer the sound on its own, and
 # visionos needs no deno run; the embedded player can still work when the others
 # answer "Sign in to confirm you're not a bot", but it only has video with sound.
@@ -535,6 +537,8 @@ class Handlers:
             try:
                 data = type(provider).get_download_metadata(provider, url, download)
             except AudioProviderError as exc:
+                if disk.is_full(exc):  # another client would not find more room
+                    raise
                 error = exc
                 reason = str(exc.__cause__ or exc)
                 print(f"YouTube client {client} failed: {reason[:300]}", file=sys.stderr)

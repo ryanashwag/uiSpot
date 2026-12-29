@@ -637,7 +637,7 @@ class Budget(unittest.TestCase):
         patches = [
             mock.patch.object(engine, "start_spotdl", lambda queries: None),
             mock.patch.object(engine, "warm_up", lambda downloader: None),
-            mock.patch.object(engine, "look_up", lambda queries: (songs, [])),
+            mock.patch.object(engine, "look_up", lambda queries, *more: (songs, [])),
             mock.patch.object(engine, "emit", emit),
             mock.patch.object(AudioProvider, "get_download_metadata", metadata),
             mock.patch.object(
@@ -711,7 +711,7 @@ class Causes(unittest.TestCase):
         patches = [
             mock.patch.object(engine, "start_spotdl", lambda queries: None),
             mock.patch.object(engine, "warm_up", lambda downloader: None),
-            mock.patch.object(engine, "look_up", lambda queries: (songs, [])),
+            mock.patch.object(engine, "look_up", lambda queries, *more: (songs, [])),
             mock.patch.object(engine, "emit", emit),
             mock.patch.object(AudioProvider, "get_download_metadata", metadata),
             mock.patch.object(YouTubeMusic, "search", lambda self, about, *_: links[about.track_number]),

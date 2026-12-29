@@ -14,7 +14,7 @@ pub enum Bar {
     /// Working, with nothing to measure yet.
     Unknown,
     At(u8),
-    /// Yellow: waiting for the internet.
+    /// Yellow: waiting for the user, for internet or room on the disk.
     Paused,
 }
 
@@ -25,8 +25,9 @@ pub struct Shown {
     /// The songs of the running job are known.
     listed: bool,
     progress: f32,
-    /// The queue was paused for want of internet, and nothing has started since.
-    offline: bool,
+    /// The queue was paused for want of internet, disk space or the save folder,
+    /// and nothing has started since.
+    stopped: bool,
     pub paused: bool,
 }
 
@@ -35,7 +36,7 @@ impl Shown {
         self.busy = view.busy;
         self.listed = !view.summary.is_empty();
         self.progress = view.progress;
-        self.offline = view.offline;
+        self.stopped = view.stopped;
     }
 
     /// The same as the bar in the window, while that one is there.
@@ -43,7 +44,7 @@ impl Shown {
         match (self.busy, self.listed) {
             (true, false) => Bar::Unknown,
             (true, true) => Bar::At((self.progress.clamp(0.0, 1.0) * 100.0) as u8),
-            _ if self.offline && self.paused => Bar::Paused,
+            _ if self.stopped && self.paused => Bar::Paused,
             _ => Bar::Off,
         }
     }
@@ -106,7 +107,7 @@ mod tests {
         shown.view(&view);
         shown.paused = true;
         assert_eq!(shown.bar(), Bar::Off);
-        view.offline = true;
+        view.stopped = true;
         shown.view(&view);
         assert_eq!(shown.bar(), Bar::Paused);
         // The queue was cleared.

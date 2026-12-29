@@ -17,9 +17,13 @@ Each release lists the installer's SHA-256 if you want to check the file.
 
 To move to a newer version, download its installer and run it; your settings and playlists are kept. **Get updates** in the app opens the download page.
 
+Each time it opens, uiSpot asks GitHub what the newest version is, and shows a note if yours is older. **Get it** opens the download page; nothing is downloaded or installed by itself. The question carries nothing about you: only that uiSpot is asking. To stop it, turn off **Tell me about new versions** in Settings. A build with its own [update folder](#updating-your-own-build) never asks.
+
 ## Features
 
 - Download a single song, an album, a playlist or an artist, with progress for each song
+- An artist link means every song of theirs, so uiSpot first asks, and says how many there are. That covers their albums, singles and compilations; a recording that appears twice is downloaded once
+- Says why when something can't be done: the disk is full, the save folder can't be reached, a playlist is private, or a list has songs that can't be downloaded (files from someone's computer, podcasts, or songs no longer on Spotify). When the disk or the folder is the problem, the queue pauses instead of failing song after song
 - **Search by name:** type a song's name, press **Download**, and pick the right one from the list
 - **Queue:** keep adding while songs download, or paste several links at once. **Up next** shows what is waiting; it is kept if you close uiSpot, and waits for **Start** when you open it again
 - Links that can't be used, such as YouTube links, are named instead of finding a random song

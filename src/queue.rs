@@ -5,7 +5,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ask::Questions;
 use crate::files;
+use crate::job::Stop;
 use crate::links;
 use crate::view::{QueueRow, QueueView};
 
@@ -20,6 +22,8 @@ pub struct Item {
     pub name: String,
     pub detail: String,
     pub cover: Option<String>,
+    /// The user said yes to every song of this artist.
+    pub agreed: bool,
     /// Tells rows apart on screen.
     #[serde(skip)]
     pub id: u64,
@@ -86,14 +90,34 @@ impl Queue {
         self.running.clone()
     }
 
-    /// The running job is over. Without internet it goes back to the front and
-    /// the queue waits, rather than every item failing in turn.
-    pub fn finished(&mut self, offline: bool) {
-        let Some(item) = self.running.take() else { return };
-        if offline {
-            self.waiting.push_front(item);
-            self.paused = true;
+    /// The running job is over. `again`: the link goes back to the front, as
+    /// nothing of it was listed. `pause`: the queue waits, rather than every
+    /// item failing in turn.
+    pub fn finished(&mut self, again: bool, pause: bool) {
+        if let Some(item) = self.running.take() {
+            if again {
+                self.waiting.push_front(item);
+            }
         }
+        self.paused |= pause && !self.waiting.is_empty();
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// True if this link waits for its turn.
+    pub fn waits(&self, url: &str) -> bool {
+        self.waiting.iter().any(|item| item.url == url)
+    }
+
+    /// Takes out a waiting link nobody agreed to, such as a short link that has
+    /// turned out to be an artist.
+    pub fn take_unagreed(&mut self, url: &str) -> Option<Item> {
+        let i = self.waiting.iter().position(|item| item.url == url && !item.agreed)?;
+        let item = self.waiting.remove(i);
+        self.paused &= !self.waiting.is_empty();
+        item
     }
 
     pub fn resume(&mut self) {
@@ -178,6 +202,8 @@ impl Queue {
             if !formats.contains(&item.format.as_str()) {
                 item.format = formats[0].into();
             }
+            // An artist link from before the question was accepted then.
+            item.agreed |= links::kind(&item.url) == "Artist";
             Some(item)
         });
         // Repeats too: the running link may have been asked for again.
@@ -187,11 +213,24 @@ impl Queue {
     }
 }
 
+/// What an answer about an artist comes to.
+#[derive(PartialEq, Debug)]
+pub enum Answered {
+    /// It is not the question on the screen any more, or the app is closing.
+    Late,
+    No,
+    /// Yes, but that artist is in the queue already.
+    Waiting,
+    Yes(Item),
+}
+
 /// Whose turn it is: the one job that may run, and what waits behind it. Every
 /// start, end, cancel and close is decided here, behind one lock.
 #[derive(Default)]
 pub struct Turns {
     pub queue: Queue,
+    /// Artists to be asked about before anything of theirs is downloaded.
+    pub asks: Questions,
     /// Counts jobs, so that a late Cancel or ending cannot touch a newer one.
     job: u64,
     busy: bool,
@@ -235,15 +274,24 @@ impl Turns {
         self.busy && !self.closing && job == self.job
     }
 
-    /// Ends `job`. False if nothing is to be done: the app is closing, which
-    /// leaves the running link in the queue file to come back.
-    pub fn end(&mut self, job: u64, offline: bool) -> bool {
+    /// Ends `job`, which was stopped by `stop` if anything, `listed` if its songs
+    /// are on the screen. None if nothing is to be done: the app is closing,
+    /// which leaves the running link in the queue file to come back. Otherwise
+    /// true if the queue now waits because of `stop`.
+    pub fn end(&mut self, job: u64, stop: Option<Stop>, listed: bool) -> Option<bool> {
         if !self.is_current(job) {
-            return false;
+            return None;
         }
         self.busy = false;
-        self.queue.finished(offline);
-        true
+        let queued = self.queue.running.is_some();
+        // Songs that are listed stay as rows to retry. Without any, the link
+        // comes back.
+        let again = queued && stop.is_some() && !listed;
+        // Without internet only the queue's own downloads make it wait; a disk
+        // or folder that cannot be written to would fail whatever comes next.
+        let pause = stop.is_some_and(|stop| stop != Stop::Offline || queued);
+        self.queue.finished(again, pause);
+        Some(pause && self.queue.paused())
     }
 
     /// True if nothing has started since `job`, which has ended, and the app
@@ -254,6 +302,29 @@ impl Turns {
 
     pub fn close(&mut self) {
         self.closing = true;
+    }
+
+    /// Takes the answer to question `number` about an artist, once.
+    pub fn answer(&mut self, number: u64, yes: bool, format: &str) -> Answered {
+        if self.closing {
+            return Answered::Late;
+        }
+        let Some(question) = self.asks.take(number) else { return Answered::Late };
+        if !yes {
+            return Answered::No;
+        }
+        if self.queue.waits(&question.link) {
+            return Answered::Waiting;
+        }
+        Answered::Yes(Item {
+            url: question.link,
+            format: format.into(),
+            name: question.name,
+            detail: "Artist".into(),
+            cover: question.cover,
+            agreed: true,
+            ..Default::default()
+        })
     }
 }
 
@@ -281,7 +352,7 @@ mod tests {
         assert!(queue.take_next().is_none(), "one is running");
         // The running one is not waiting, so it may be asked for again.
         assert_eq!(queue.add(vec![item("a")]), 1);
-        queue.finished(false);
+        queue.finished(false, false);
         assert_eq!(queue.take_next().unwrap().url, item("b").url);
         assert_eq!(urls(&queue), ["c", "a"]);
     }
@@ -291,7 +362,7 @@ mod tests {
         let mut queue = Queue::default();
         queue.add(vec![item("a"), item("b")]);
         queue.take_next();
-        queue.finished(true);
+        queue.finished(true, true);
         assert_eq!(urls(&queue), ["a", "b"]);
         assert!(queue.view().paused && queue.take_next().is_none());
         queue.resume();
@@ -339,22 +410,118 @@ mod tests {
     }
 
     #[test]
+    fn an_artist_waiting_from_before_was_agreed_to() {
+        let dir = std::env::temp_dir().join(format!("uispot-agreed-{}", std::process::id()));
+        let file = dir.join("queue.json");
+        let old = r#"{"items":[{"url":"https://open.spotify.com/artist/a"},
+            {"url":"https://spotify.link/b"},{"url":"https://open.spotify.com/track/c"}]}"#;
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, old).unwrap();
+        let mut queue = Queue::load(&file, &FORMATS);
+        let agreed: Vec<bool> = queue.waiting.iter().map(|item| item.agreed).collect();
+        assert_eq!(agreed, [true, false, false]);
+        // It is written down, so it holds after the next restart.
+        queue.save(&file).unwrap();
+        assert!(Queue::load(&file, &FORMATS).waiting[0].agreed);
+        // Only a link nobody agreed to is taken out again.
+        assert!(queue.take_unagreed("https://open.spotify.com/artist/a").is_none());
+        assert!(queue.take_unagreed("https://spotify.link/b").is_some());
+        assert_eq!(queue.waiting.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn one_job_at_a_time_and_late_calls_miss() {
         let mut turns = Turns::default();
         turns.queue.add(vec![item("a"), item("b")]);
         let (first, _) = turns.next().unwrap();
         assert!(turns.next().is_none() && turns.claim().is_none());
-        assert!(turns.end(first, false));
+        assert_eq!(turns.end(first, None, true), Some(false));
         let (second, taken) = turns.next().unwrap();
         assert_eq!(taken.url, item("b").url);
         // A Cancel or ending meant for the first one.
-        assert!(!turns.is_current(first) && !turns.end(first, false));
+        assert!(!turns.is_current(first) && turns.end(first, None, true).is_none());
         assert!(turns.busy() && turns.is_current(second));
 
         // Closing: the running link stays, and nothing starts again.
         turns.close();
-        assert!(!turns.end(second, false) && turns.claim().is_none());
+        assert!(turns.end(second, None, true).is_none() && turns.claim().is_none());
         assert_eq!(turns.queue.running.as_ref().unwrap().url, item("b").url);
+    }
+
+    #[test]
+    fn a_full_disk_or_lost_folder_pauses_the_queue() {
+        let start = |turns: &mut Turns| {
+            turns.queue.add(vec![item("a"), item("b")]);
+            turns.next().unwrap().0
+        };
+        // Its songs are listed: they stay as rows to retry, and the rest waits.
+        let mut turns = Turns::default();
+        let job = start(&mut turns);
+        assert_eq!(turns.end(job, Some(Stop::Full), true), Some(true));
+        assert_eq!(urls(&turns.queue), ["b"]);
+        assert!(turns.next().is_none(), "paused");
+
+        // Nothing was listed, as the folder could not be reached: the link waits too.
+        for stop in [Stop::Unreachable, Stop::Denied, Stop::Full] {
+            let mut turns = Turns::default();
+            let job = start(&mut turns);
+            assert_eq!(turns.end(job, Some(stop), false), Some(true));
+            assert_eq!(urls(&turns.queue), ["a", "b"]);
+        }
+
+        // A retry, which is not from the queue, also makes what waits stop.
+        let mut turns = Turns::default();
+        let job = turns.claim().unwrap();
+        turns.queue.add(vec![item("a")]);
+        assert_eq!(turns.end(job, Some(Stop::Full), true), Some(true));
+        // But without internet it does not, as before.
+        let mut turns = Turns::default();
+        let job = turns.claim().unwrap();
+        turns.queue.add(vec![item("a")]);
+        assert_eq!(turns.end(job, Some(Stop::Offline), true), Some(false));
+        assert!(turns.next().is_some());
+
+        // Without internet nothing of a queued link is listed: it comes back.
+        let mut turns = Turns::default();
+        let job = start(&mut turns);
+        assert_eq!(turns.end(job, Some(Stop::Offline), false), Some(true));
+        assert_eq!(urls(&turns.queue), ["a", "b"]);
+
+        // Nothing waits, so nothing is paused.
+        let mut turns = Turns::default();
+        turns.queue.add(vec![item("a")]);
+        let job = turns.next().unwrap().0;
+        assert_eq!(turns.end(job, Some(Stop::Full), true), Some(false));
+        assert!(!turns.queue.paused());
+    }
+
+    #[test]
+    fn an_answer_about_an_artist_counts_once() {
+        let mut turns = Turns::default();
+        let number = |turns: &Turns| turns.asks.current().unwrap().number;
+        turns.asks.ask("a", "Bee", None);
+        turns.asks.ask("b", "", None);
+        let first = number(&turns);
+        // While something downloads it waits its turn like any link.
+        turns.queue.add(vec![item("x")]);
+        turns.next().unwrap();
+        let Answered::Yes(item) = turns.answer(first, true, "opus") else { panic!() };
+        assert_eq!((item.url.as_str(), item.name.as_str(), item.format.as_str()), ("a", "Bee", "opus"));
+        assert!(item.agreed);
+        turns.queue.add(vec![item]);
+        assert!(turns.next().is_none() && turns.queue.waits("a"));
+        // The same button again says nothing about the artist after it.
+        assert_eq!(turns.answer(first, true, "mp3"), Answered::Late);
+        assert_eq!(number(&turns), first + 1);
+        assert_eq!(turns.answer(first + 1, false, "mp3"), Answered::No);
+        assert!(!turns.queue.waits("b"));
+
+        turns.asks.ask("a", "", None);
+        assert_eq!(turns.answer(number(&turns), true, "mp3"), Answered::Waiting);
+        turns.asks.ask("c", "", None);
+        turns.close();
+        assert_eq!(turns.answer(number(&turns), true, "mp3"), Answered::Late);
     }
 
     #[test]
@@ -364,14 +531,14 @@ mod tests {
         turns.queue.add(vec![item("a")]);
         let (first, _) = turns.next().unwrap();
         turns.queue.add(vec![item("b")]);
-        assert!(turns.end(first, false));
+        assert!(turns.end(first, None, true).is_some());
         assert!(turns.next().is_some() && !turns.quiet_since(first));
 
         // Just after: the end was summed up, but is no longer worth telling.
         let mut turns = Turns::default();
         turns.queue.add(vec![item("a")]);
         let (first, _) = turns.next().unwrap();
-        assert!(turns.end(first, false) && turns.next().is_none());
+        assert!(turns.end(first, None, true).is_some() && turns.next().is_none());
         assert!(turns.quiet_since(first));
         turns.queue.add(vec![item("b")]);
         turns.next().unwrap();
@@ -394,7 +561,7 @@ mod tests {
                 let end = scope.spawn(|| {
                     barrier.wait();
                     let mut turns = turns.lock().unwrap();
-                    turns.end(first, false).then(|| turns.next()).flatten().map(|(n, _)| n)
+                    turns.end(first, None, true).and_then(|_| turns.next()).map(|(n, _)| n)
                 });
                 let cancel = scope.spawn(|| {
                     barrier.wait();
@@ -462,7 +629,7 @@ mod tests {
         queue.remove(queue.waiting[2].id);
 
         // A finished one is gone from the file.
-        queue.finished(false);
+        queue.finished(false, false);
         queue.save(&file).unwrap();
         assert_eq!(urls(&Queue::load(&file, &FORMATS)), ["b", "c"]);
 

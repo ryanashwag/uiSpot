@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ask;
 mod describe;
 mod engine;
 mod files;
@@ -11,6 +12,7 @@ mod now_playing;
 mod playlists;
 mod privacy;
 mod queue;
+mod release;
 mod report;
 mod search;
 mod system;
@@ -24,7 +26,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::Duration;
 
@@ -32,10 +34,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, Theme, WebviewWindow, WindowEvent};
 
 use engine::{Control, Ended, Run};
-use job::{Batch, Job, Ran};
+use job::{Batch, Job, Ran, Stop};
 use notify::Over;
 use report::{Facts, Failure};
-use queue::{Item, Queue, Turns};
+use queue::{Answered, Item, Queue, Turns};
 use view::{Fix, Snapshot, Ui, View};
 
 /// The choices offered for each setting; the first is the default.
@@ -50,6 +52,8 @@ const NAMES: [&str; 5] =
 const THEMES: [&str; 3] = ["system", "light", "dark"];
 /// Where installers are published, for copies without their own update folder.
 const RELEASES: &str = "https://github.com/ryanashwag/uiSpot/releases/latest";
+/// How long after the window shows GitHub is asked for a newer version.
+const RELEASE_DELAY: Duration = Duration::from_secs(4);
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -68,6 +72,10 @@ struct Settings {
     theme: Option<String>,
     /// Say when downloads finish. Unset means yes.
     notify: Option<bool>,
+    /// Say when a newer version is out. Unset means yes.
+    tell_new_versions: Option<bool>,
+    /// The newer version whose notice was closed.
+    seen_version: Option<String>,
 }
 
 /// Set by scripts/build.ps1; 0 for a plain `cargo build`.
@@ -272,6 +280,25 @@ fn engine_in(dir: &Path, build: u64) -> PathBuf {
     }
 }
 
+/// Asks GitHub for a newer version, a few seconds from now. `wanted` is asked
+/// right before: the switch may be off by then.
+fn look_for_release(
+    url: String,
+    delay: Duration,
+    wanted: impl Fn() -> bool + Send + 'static,
+    found: impl FnOnce(String) + Send + 'static,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        thread::sleep(delay);
+        if !wanted() {
+            return;
+        }
+        if let Some(version) = release::ask(url, env!("CARGO_PKG_VERSION")) {
+            found(version);
+        }
+    })
+}
+
 /// The list, the one job that may be running over it, and what waits.
 struct App {
     handle: AppHandle,
@@ -293,6 +320,12 @@ struct App {
     offered: Mutex<Option<Offer>>,
     /// Held while looking for an update.
     updating: Mutex<()>,
+    asker: ask::Asker,
+    /// The settings file could not be read at the start, so a switch may be off
+    /// that looks on.
+    settings_unread: bool,
+    /// GitHub is asked once each time uiSpot opens.
+    asked_release: Once,
 }
 
 impl App {
@@ -318,6 +351,7 @@ impl App {
             // Moving on by itself, what went wrong before stays to be read.
             if asked {
                 view.detail.clear();
+                view.note.clear();
             }
             let folder = PathBuf::from(&view.folder);
             (folder, view.quality.clone(), view.name.clone(), view.lyrics, view.overwrite)
@@ -355,7 +389,7 @@ impl App {
     fn advance(&self, ui: &Ui, turns: &mut Turns, asked: bool) -> bool {
         let Some((number, item)) = turns.next() else { return false };
         self.job.lock().unwrap().begin();
-        let batch = Batch::new(vec![item.url], &item.format, false);
+        let batch = Batch { agreed: item.agreed, ..Batch::new(vec![item.url], &item.format, false) };
         // Queued songs are a new download whether or not it started by itself.
         self.start(ui, number, vec![batch], asked, true);
         true
@@ -364,14 +398,34 @@ impl App {
     /// Writes the queue to disk and shows it.
     fn publish(&self, ui: &Ui, turns: &Turns) {
         if let Some(Err(e)) = queue_file().map(|file| turns.queue.save(&file)) {
-            ui.update(|view| view.detail = format!("Could not save your queue: {e}"));
+            ui.update(|view| {
+                // A full disk is the reason for both, and has already been said.
+                if !view.detail.contains("disk is full") {
+                    view.detail = format!("Could not save your queue: {e}");
+                }
+            });
         }
         let queue = turns.queue.view();
-        // Nothing waits any more, so nothing waits for the internet.
-        if !queue.paused && ui.read(|view| view.offline) {
-            ui.update(|view| view.offline = false);
+        // Nothing waits any more, so nothing waits for the user.
+        if !queue.paused && ui.read(|view| view.stopped) {
+            ui.update(|view| view.stopped = false);
+        }
+        let card = turns.asks.card();
+        if ui.read(|view| view.ask != card) {
+            ui.update(|view| view.ask = card);
         }
         ui.set_queue(queue);
+    }
+
+    /// Puts an artist in line to be asked about, unless it waits in the queue
+    /// already. `known` is its row, if it had one.
+    fn ask_about(&self, ui: &Ui, turns: &mut Turns, link: &str, known: Option<&Item>) {
+        if turns.queue.waits(link) {
+            ui.update(|view| view.add_note("Already waiting in the queue."));
+            return;
+        }
+        let (name, cover) = known.map(|i| (i.name.clone(), i.cover.clone())).unwrap_or_default();
+        turns.asks.ask(link, &name, cover);
     }
 
     fn job_ended(&self, ui: &Ui, number: u64, ended: Ended) {
@@ -381,34 +435,45 @@ impl App {
             let mut turns = self.turns.lock().unwrap();
             let item = turns.queue.running().cloned();
             // Closing, the link stays in the queue file.
-            if !turns.end(number, ended.offline) {
-                return;
-            }
+            let Some(paused) = turns.end(number, ended.stop, ended.listed) else { return };
             // Read under `turns`, which Cancel takes too: pressed until now, it counts.
             let cancelled = self.control.lock().unwrap().lock().unwrap().cancelled();
-            let paused = ended.offline && item.is_some();
-            let message = match (&item, ended.why) {
-                _ if paused => Some(
-                    "Could not reach Spotify, so the queue is paused. Check your internet \
-                     connection, then press Start."
-                        .to_string(),
-                ),
-                (Some(item), Some(why)) => Some(format!("{}: {why}", item.label())),
+            // Short links that turned out to be artists: asked about, now that
+            // they are out of the queue.
+            let known = item.as_ref().filter(|_| ended.artists.len() == 1);
+            for link in &ended.artists {
+                self.ask_about(ui, &mut turns, link, known);
+            }
+            let message = match (&item, ended.why, ended.stop) {
+                (_, _, Some(stop)) if paused => Some(stop.queue().to_string()),
+                (Some(item), Some(why), _) => Some(format!("{}: {why}", item.label())),
                 _ => None,
             };
-            if let (Some(item), Some(message)) = (item, message) {
+            if let Some(message) = message {
+                let (link, format) = match &item {
+                    Some(item) => (item.url.clone(), item.format.clone()),
+                    None => (String::new(), ui.read(|view| view.format.clone())),
+                };
                 // Read before the next download sets its own.
-                let ran = self.job.lock().unwrap().ran_for(&item.format);
-                let failure = Failure::job(&message, &item.url, &item.format, ran, &ended.cause);
+                let ran = self.job.lock().unwrap().ran_for(&format);
+                let failure = Failure::job(&message, &link, &format, ran, &ended.cause);
                 ui.update(|view| {
-                    view.offline = paused;
+                    view.stopped = paused;
                     view.show_failure(failure);
                 });
             }
             // The window stays busy from one job to the next.
             if !self.advance(ui, &mut turns, false) {
                 let (counts, unlisted) = self.job.lock().unwrap().take_tally();
-                over = Some(Over { counts, unlisted, paused, cancelled });
+                // Only a question to show for it is nothing to announce.
+                let asking = !ended.artists.is_empty() && counts.total == 0 && unlisted == 0;
+                over = (!asking).then_some(Over {
+                    counts,
+                    unlisted,
+                    paused: ended.stop.filter(|_| paused),
+                    stopped: ended.stop.filter(|&stop| !paused && stop != Stop::Offline),
+                    cancelled,
+                });
                 ui.update(|view| {
                     view.busy = false;
                     // A Cancel that came too late to stop anything has left its words.
@@ -434,6 +499,7 @@ impl App {
         }
         self.checker.job_ended(ui, ended.sync_waiting, ended.synced);
         self.describer.kick(&self.handle);
+        self.asker.kick(&self.handle, false);
     }
 
     /// Puts links in the queue, starting at once if nothing is in the way.
@@ -444,20 +510,52 @@ impl App {
             if turns.closing() {
                 return 0;
             }
-            let idle = !turns.busy();
-            let added = turns.queue.add(items);
-            if added > 0 {
-                ui.update(|view| view.offline = false);
-            }
-            if added > 0 && idle {
-                turns.queue.resume();
-                self.advance(ui, &mut turns, true);
-            }
+            let added = self.queue_up(ui, &mut turns, items);
             self.publish(ui, &turns);
             added
         };
         self.describer.kick(&self.handle);
         added
+    }
+
+    /// The part of `add` that is done with `turns` locked.
+    fn queue_up(&self, ui: &Ui, turns: &mut Turns, items: Vec<Item>) -> usize {
+        let idle = !turns.busy();
+        let added = turns.queue.add(items);
+        if added > 0 {
+            ui.update(|view| view.stopped = false);
+        }
+        if added > 0 && idle {
+            turns.queue.resume();
+            self.advance(ui, turns, true);
+        }
+        added
+    }
+
+    /// The answer to question `number` about an artist. A number that is no
+    /// longer the one on screen does nothing.
+    fn answer(&self, ui: &Ui, number: u64, yes: bool) -> Submitted {
+        let mut said = Submitted::default();
+        {
+            let mut turns = self.turns.lock().unwrap();
+            let format = ui.read(|view| view.format.clone());
+            match turns.answer(number, yes, &format) {
+                Answered::Late => return said,
+                Answered::No => {}
+                Answered::Waiting => {
+                    ui.update(|view| view.add_note("Already waiting in the queue."));
+                }
+                Answered::Yes(item) => {
+                    let name = if item.name.is_empty() { "the artist" } else { &item.name };
+                    said.announce = format!("Added {name} to the downloads.");
+                    self.queue_up(ui, &mut turns, vec![item]);
+                }
+            }
+            self.publish(ui, &turns);
+        }
+        self.describer.kick(&self.handle);
+        self.asker.kick(&self.handle, false);
+        said
     }
 
     /// Starts a job that is not from the queue, if none is running. `prepare`
@@ -574,6 +672,7 @@ impl App {
             self.control.lock().unwrap().lock().unwrap().cancel();
             self.worker.lock().unwrap().take()
         };
+        self.asker.shut_down();
         self.handle.state::<Ui>().close_taskbar();
         notify::withdraw();
         self.checker.shut_down();
@@ -648,8 +747,23 @@ fn snapshot(ui: State<Ui>) -> Snapshot {
 
 /// The page is drawn; show the window without a blank flash first.
 #[tauri::command]
-fn ready(window: WebviewWindow) {
+fn ready(window: WebviewWindow, app: State<App>, ui: State<Ui>) {
     let _ = window.show();
+    // A copy with its own update folder has its own way of updating.
+    if app.settings_unread || ui.read(|view| view.local_updates) {
+        return;
+    }
+    let Some(url) = release::address(RELEASES) else { return };
+    app.asked_release.call_once(|| {
+        let (asked, told) = (ui.inner().clone(), ui.inner().clone());
+        look_for_release(
+            url,
+            RELEASE_DELAY,
+            move || asked.read(|view| view.tell_new),
+            // Whether it is shown is decided with the switch as it is by then.
+            move |version| told.update(|view| view.found_version = version),
+        );
+    });
 }
 
 /// What became of the text in the box.
@@ -659,6 +773,8 @@ struct Submitted {
     clear: bool,
     /// For screen readers.
     announce: String,
+    /// An artist is now asked about.
+    asking: bool,
 }
 
 /// The Download or Add button: links are queued, anything else is searched for.
@@ -675,15 +791,38 @@ fn download(app: State<App>, ui: State<Ui>, query: String) -> Submitted {
     app.lookup.close(&ui);
     let format = ui.read(|view| view.format.clone());
     let item = |url: &String| Item { url: url.clone(), format: format.clone(), ..Default::default() };
-    let added = app.add(&ui, found.links.iter().map(item).collect());
-    let report = links::report(&found, added, found.links.len() - added);
-    let announce = if report.is_empty() {
-        format!("Added {added} to the downloads.")
-    } else {
+    // An artist is every song of theirs: asked about, never just added.
+    let (artists, others): (Vec<&String>, Vec<&String>) =
+        found.links.iter().partition(|url| links::kind(url) == "Artist");
+    let added = app.add(&ui, others.iter().map(|url| item(url)).collect());
+    let mut waiting = others.len() - added;
+    let asking = !artists.is_empty() && {
+        let mut asked = false;
+        {
+            let mut turns = app.turns.lock().unwrap();
+            for url in artists {
+                if turns.queue.waits(url) {
+                    waiting += 1;
+                } else if !turns.closing() {
+                    turns.asks.ask(url, "", None);
+                    asked = true;
+                }
+            }
+            app.publish(&ui, &turns);
+        }
+        app.asker.kick(&app.handle, false);
+        asked
+    };
+    let report = links::report(&found, added, waiting);
+    let announce = if !report.is_empty() {
         ui.update(|view| view.detail = report);
         String::new()
+    } else if added > 0 {
+        format!("Added {added} to the downloads.")
+    } else {
+        String::new()
     };
-    Submitted { clear: added > 0, announce }
+    Submitted { clear: added > 0 || asking, announce, asking }
 }
 
 /// One of the songs found by name was picked.
@@ -709,7 +848,56 @@ fn search_pick(app: State<App>, ui: State<Ui>, url: String) -> Submitted {
         ui.update(|view| view.detail = "Already waiting in the queue.".into());
         return Submitted::default();
     }
-    Submitted { clear: true, announce: format!("Added {name} to the downloads.") }
+    Submitted { clear: true, announce: format!("Added {name} to the downloads."), asking: false }
+}
+
+/// Yes or Cancel on the question about an artist.
+#[tauri::command]
+fn ask_answer(app: State<App>, ui: State<Ui>, number: u64, yes: bool) -> Submitted {
+    app.answer(&ui, number, yes)
+}
+
+/// Try again, on a question that found no connection.
+#[tauri::command]
+fn ask_again(app: State<App>, ui: State<Ui>, number: u64) {
+    {
+        let mut turns = app.turns.lock().unwrap();
+        if turns.asks.current().is_none_or(|q| q.number != number || !q.offline) {
+            return;
+        }
+        turns.asks.update(number, |q| {
+            q.offline = false;
+            q.counting = true;
+        });
+        app.publish(&ui, &turns);
+    }
+    app.asker.kick(&app.handle, true);
+}
+
+/// The notice about a newer version was closed: not again for that one.
+fn close_notice(ui: &Ui) {
+    let version = ui.update(|view| {
+        view.seen_version = view.found_version.clone();
+        view.seen_version.clone()
+    });
+    if !version.is_empty() {
+        remember(ui, |s| s.seen_version = Some(version));
+    }
+}
+
+#[tauri::command]
+fn dismiss_version(ui: State<Ui>) {
+    close_notice(&ui);
+}
+
+/// Get it: opens the download page. The address is fixed, never one that was
+/// answered, and nothing is installed.
+#[tauri::command]
+fn get_new_version(ui: State<Ui>) {
+    close_notice(&ui);
+    if fix::open_url(RELEASES).is_err() {
+        ui.update(|view| view.detail = format!("New versions are at {RELEASES}"));
+    }
 }
 
 #[tauri::command]
@@ -804,7 +992,14 @@ fn cancel(app: State<App>, ui: State<Ui>, job: u64) {
 
 #[tauri::command]
 fn dismiss(ui: State<Ui>) {
-    ui.update(|view| view.detail.clear());
+    ui.update(|view| {
+        // The ordinary message waits behind the other one.
+        if view.detail.is_empty() {
+            view.note.clear();
+        } else {
+            view.detail.clear();
+        }
+    });
 }
 
 /// Shows one song's error in the message box.
@@ -867,6 +1062,7 @@ enum Change {
     Lyrics(bool),
     Overwrite(bool),
     Notify(bool),
+    NewVersions(bool),
     Theme(String),
     Scale(u32),
 }
@@ -900,6 +1096,10 @@ fn set_setting(window: WebviewWindow, ui: State<Ui>, change: Change) {
         Change::Notify(on) => {
             ui.update(|view| view.notify = on);
             remember(&ui, |s| s.notify = Some(on));
+        }
+        Change::NewVersions(on) => {
+            ui.update(|view| view.tell_new = on);
+            remember(&ui, |s| s.tell_new_versions = Some(on));
         }
         Change::Theme(value) => {
             let value = one_of(&THEMES, Some(&value)).to_string();
@@ -1079,12 +1279,16 @@ fn setup(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         lyrics: settings.lyrics,
         overwrite: settings.overwrite,
         notify: settings.notify.unwrap_or(true),
+        tell_new: settings.tell_new_versions.unwrap_or(true),
+        seen_version: settings.seen_version.clone().unwrap_or_default(),
+        version: env!("CARGO_PKG_VERSION").into(),
         theme: one_of(&THEMES, settings.theme.as_deref()).into(),
         scale: zoom::valid(settings.scale.unwrap_or(100)),
         status: "Ready".into(),
         ..Default::default()
     };
     view.local_updates = update_folder(settings).is_some();
+    let settings_unread = problem.is_some();
     if let Some(why) = problem {
         show_settings_error(&mut view, why);
     }
@@ -1122,6 +1326,9 @@ fn setup(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         checker: playlists::Checker::load(),
         offered: Mutex::default(),
         updating: Mutex::default(),
+        asker: Default::default(),
+        settings_unread,
+        asked_release: Once::new(),
     });
     // Names still missing for what was waiting.
     handle.state::<App>().describer.kick(handle);
@@ -1139,6 +1346,10 @@ fn main() {
             download,
             search_pick,
             search_close,
+            ask_answer,
+            ask_again,
+            dismiss_version,
+            get_new_version,
             queue_remove,
             queue_clear,
             songs_clear,
@@ -1204,6 +1415,35 @@ mod tests {
         assert_eq!(old.notify, None);
         let off: Settings = serde_json::from_str(r#"{"notify":false}"#).unwrap();
         assert_eq!(off.notify, Some(false));
+        assert!(old.tell_new_versions.is_none() && old.seen_version.is_none());
+        let kept = r#"{"tell_new_versions":false,"seen_version":"0.3.0"}"#;
+        let kept: Settings = serde_json::from_str(kept).unwrap();
+        assert_eq!((kept.tell_new_versions, kept.seen_version.as_deref()), (Some(false), Some("0.3.0")));
+    }
+
+    #[test]
+    fn github_is_asked_only_if_still_wanted() {
+        let ask = |wanted: bool| {
+            let (send, asked) = std::sync::mpsc::channel();
+            // Nobody listens here: what matters is whether it is asked at all.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let thread = look_for_release(url, Duration::ZERO, move || wanted, move |v| {
+                let _ = send.send(v);
+            });
+            let started = std::time::Instant::now();
+            let mut connected = false;
+            while !thread.is_finished() && started.elapsed() < Duration::from_secs(5) {
+                connected |= listener.accept().is_ok();
+                thread::sleep(Duration::from_millis(10));
+            }
+            connected |= listener.accept().is_ok();
+            assert!(asked.try_recv().is_err());
+            connected
+        };
+        assert!(!ask(false));
+        assert!(ask(true));
     }
 
     #[test]
