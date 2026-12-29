@@ -1,6 +1,6 @@
 [package]
 name = "uispot"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -11,6 +11,8 @@ opener = { version = "0.8", features = ["reveal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "6"
+# Already built for tauri; used directly in src/now_playing.rs.
+windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Media_Control"] }
 # Already built for rfd; used directly in src/system.rs.
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

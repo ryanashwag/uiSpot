@@ -665,6 +665,31 @@ def candidates(query: str, limit: int = 12) -> int:
     return 0
 
 
+def now_playing(title: str, artist: str, album: str, seconds: int) -> int:
+    """Reports the Spotify link of a song known only by name."""
+    start_spotdl()
+
+    from match import find
+    from spotdl.utils.spotify import SpotifyClient
+
+    def search(term):
+        return SpotifyClient().search(term, type="track")["tracks"]["items"]
+
+    try:
+        track = find(search, title, artist, album, seconds)
+    except Exception:
+        import traceback
+
+        traceback.print_exc()
+        emit(type="error", text="Could not search Spotify. Check your connection and try again.")
+        return 1
+    if track is None:
+        emit(type="error", text="Could not find this exact song on Spotify.")
+        return 1
+    emit(type="found", url=f"https://open.spotify.com/track/{track['id']}")
+    return 0
+
+
 def place_songs(songs: list, preset: str, out: Path, fmt: str, settings) -> list[Path]:
     """The file each song belongs in. May complete entries of `songs` in place."""
     from spotdl.utils.search import reinit_song
@@ -904,8 +929,13 @@ def main() -> int:
     parser.add_argument("--fix", action="store_true")
     parser.add_argument("--replace", help="the file the song was saved as before")
     parser.add_argument("--list-only", action="store_true")  # see playlists.py
+    # The query is a song title; reports its Spotify link instead of downloading.
+    parser.add_argument("--match", action="store_true")
+    parser.add_argument("--artist", default="")
+    parser.add_argument("--album", default="")
+    parser.add_argument("--seconds", type=int, default=0)
     args = parser.parse_args()
-    if not args.candidates and not (args.out and args.staging):
+    if not (args.candidates or args.match) and not (args.out and args.staging):
         parser.error("--out and --staging are required")
 
     # Keep library chatter off the event stream, and never let an odd character
@@ -916,6 +946,8 @@ def main() -> int:
     try:
         if args.candidates:
             return candidates(args.query[0])
+        if args.match:
+            return now_playing(args.query[0], args.artist, args.album, args.seconds)
         if args.list_only:
             from playlists import list_playlist
 

@@ -10,6 +10,7 @@
   <nav aria-label="Screens">
     <div class="brand">uiSpot</div>
     <button class="nav" data-screen="downloads">Downloads<span class="working" hidden aria-label="downloading"></span></button>
+    <button class="nav" data-screen="spotify">From Spotify</button>
     <button class="nav" data-screen="playlists">Playlists</button>
     <button class="nav" data-screen="settings">Settings</button>
     <div class="foot">
@@ -61,6 +62,27 @@
         </div>
         <div class="danger" id="link-error" role="alert"></div>
       </form>
+    </section>
+
+    <section id="spotify" hidden>
+      <header class="title">
+        <h1>From Spotify</h1>
+        <button id="spotify-find">Check again</button>
+      </header>
+      <div class="scroll">
+        <div class="found" id="found" hidden>
+          <div class="art" aria-hidden="true">♪</div>
+          <div class="grow">
+            <div class="muted" id="found-heading"></div>
+            <h2 id="found-title"></h2>
+            <div class="muted" id="found-details"></div>
+            <p id="found-status" role="status"></p>
+            <button class="primary" id="found-download">Download it</button>
+          </div>
+        </div>
+        <p class="empty" id="not-found" role="status"></p>
+        <p class="note muted">Shows the song in the Spotify app on this PC, or the last one uiSpot saw there. Songs played in a browser or on your phone don't show up.</p>
+      </div>
     </section>
 
     <section id="playlists" hidden>

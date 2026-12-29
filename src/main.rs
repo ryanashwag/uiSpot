@@ -3,6 +3,7 @@
 mod engine;
 mod fix;
 mod job;
+mod now_playing;
 mod playlists;
 mod system;
 mod view;
@@ -252,6 +253,7 @@ struct App {
     search: fix::Search,
     /// The song the Fix screen is about.
     fixing: Mutex<String>,
+    finder: now_playing::Finder,
     checker: playlists::Checker,
     /// The update the Install update button is about.
     offered: Mutex<Option<Offer>>,
@@ -297,6 +299,17 @@ impl App {
             engine: engine_exe(),
         };
         *self.worker.lock().unwrap() = Some(thread::spawn(move || run.start()));
+    }
+
+    /// A new download, which replaces the list. True if it started.
+    fn download(&self, ui: &Ui, query: String) -> bool {
+        if query.is_empty() || ui.read(|view| view.busy) {
+            return false;
+        }
+        *self.job.lock().unwrap() = Job::default();
+        ui.clear_songs();
+        self.start(ui, vec![Batch { queries: vec![query], extra: Vec::new() }]);
+        true
     }
 
     /// Re-runs the failed or cancelled songs among `ids`, updating their rows.
@@ -367,6 +380,7 @@ impl App {
     /// On closing: stop a running download and remove what it left half-written.
     fn shut_down(&self) {
         self.checker.shut_down();
+        self.finder.cancel();
         self.search.cancel();
         let Some(worker) = self.worker.lock().unwrap().take() else { return };
         if worker.is_finished() {
@@ -445,14 +459,28 @@ fn ready(window: WebviewWindow) {
 
 #[tauri::command]
 fn download(app: State<App>, ui: State<Ui>, query: String) {
-    let query = query.trim().to_string();
-    if query.is_empty() || ui.read(|view| view.busy) {
-        return;
+    app.download(&ui, query.trim().to_string());
+}
+
+/// The From Spotify screen was opened, or Check again pressed.
+#[tauri::command]
+fn spotify_find(app: State<App>, ui: State<Ui>) {
+    app.finder.start(&ui, engine_exe());
+}
+
+/// The From Spotify screen was left.
+#[tauri::command]
+fn spotify_leave(app: State<App>) {
+    app.finder.cancel();
+}
+
+/// Downloads the song that was found. True if it started.
+#[tauri::command]
+fn spotify_download(app: State<App>, ui: State<Ui>) -> bool {
+    if ui.read(|view| view.busy) {
+        return false;
     }
-    // A new download replaces the list.
-    *app.job.lock().unwrap() = Job::default();
-    ui.clear_songs();
-    app.start(&ui, vec![Batch { queries: vec![query], extra: Vec::new() }]);
+    app.finder.take().is_some_and(|link| app.download(&ui, link))
 }
 
 #[tauri::command]
@@ -741,6 +769,7 @@ fn setup(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         zoom::set(&window, 100, view.scale);
     }
 
+    now_playing::watch();
     handle.manage(Ui::new(handle.clone(), view));
     handle.manage(App {
         staging: Mutex::default(),
@@ -749,6 +778,7 @@ fn setup(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         worker: Mutex::default(),
         search: fix::Search::default(),
         fixing: Mutex::default(),
+        finder: now_playing::Finder::default(),
         checker: playlists::Checker::load(),
         offered: Mutex::default(),
     });
@@ -764,6 +794,9 @@ fn main() {
             snapshot,
             ready,
             download,
+            spotify_find,
+            spotify_leave,
+            spotify_download,
             retry,
             retry_failed,
             cancel,

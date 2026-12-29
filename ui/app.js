@@ -257,7 +257,7 @@ function draw(next) {
   const card = playlists.cards.find((c) => c.url === openList);
   if (!card) openList = null;
   const listShown = screen === "playlists" && Boolean(card);
-  for (const id of ["downloads", "playlists", "settings"]) $(id).hidden = screen !== id || fixShown || listShown;
+  for (const id of ["downloads", "spotify", "playlists", "settings"]) $(id).hidden = screen !== id || fixShown || listShown;
   $("playlist").hidden = !listShown;
   $("fix").hidden = !fixShown;
   for (const nav of document.querySelectorAll(".nav")) {
@@ -301,6 +301,18 @@ function draw(next) {
   $("use-link").disabled = !$("fix-link").value.trim();
   drawMatches();
 
+  const { spotify } = view;
+  $("found").hidden = !spotify.title;
+  $("not-found").hidden = Boolean(spotify.title);
+  $("not-found").textContent = spotify.finding ? "Checking the Spotify app…" : spotify.status;
+  $("found-heading").textContent = spotify.heading;
+  $("found-title").textContent = spotify.title;
+  $("found-details").textContent = spotify.details;
+  $("found-status").textContent = spotify.ready && busy ? "You can download it when the current download is done." : spotify.status;
+  $("found-status").classList.toggle("danger", spotify.failed);
+  $("found-download").disabled = busy || !spotify.ready;
+  $("spotify-find").disabled = spotify.finding;
+
   $("list-message").textContent = playlists.message;
   $("no-lists").hidden = playlists.cards.length > 0;
   $("check-all").disabled = playlists.checking || !playlists.cards.length;
@@ -322,11 +334,13 @@ function draw(next) {
 
 function show(name) {
   if (view.fix.open) invoke("fix_close");
-  const opened = name === "playlists" && screen !== "playlists";
+  const opened = name !== screen;
+  if (opened && screen === "spotify") invoke("spotify_leave");
   screen = name;
   openList = null;
   draw(view);
-  if (opened) invoke("lists_opened");
+  if (opened && name === "playlists") invoke("lists_opened");
+  if (opened && name === "spotify") invoke("spotify_find");
 }
 
 for (const nav of document.querySelectorAll(".nav")) {
@@ -366,10 +380,14 @@ for (const [input, submit] of [["query", "download"], ["list-link", "add"], ["fi
 for (const [id, command] of [
   ["cancel", "cancel"], ["retry-failed", "retry_failed"], ["fix-back", "fix_close"], ["dismiss", "dismiss"],
   ["open-folder", "open_folder"], ["choose-folder", "choose_folder"], ["check-all", "lists_check"],
+  ["spotify-find", "spotify_find"],
 ]) {
   $(id).addEventListener("click", () => invoke(command));
 }
 $("update").addEventListener("click", () => invoke(view.updateReady ? "install_update" : "update"));
+$("found-download").addEventListener("click", async () => {
+  if (await invoke("spotify_download")) show("downloads");
+});
 $("list-back").addEventListener("click", closeList);
 $("list-sync").addEventListener("click", async () => {
   if (await invoke("list_sync", { url: openList })) show("downloads");

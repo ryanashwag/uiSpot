@@ -53,6 +53,21 @@ pub struct Fix {
     pub link_error: String,
 }
 
+/// The song found in the Spotify app, waiting to be confirmed.
+#[derive(Serialize, Clone, Default)]
+pub struct Spotify {
+    /// Whether it is playing, paused or was played before.
+    pub heading: String,
+    /// Empty if there is no song.
+    pub title: String,
+    pub details: String,
+    /// Progress, the question, or why there is nothing to download.
+    pub status: String,
+    pub finding: bool,
+    pub failed: bool,
+    pub ready: bool,
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Card {
@@ -99,6 +114,7 @@ pub struct View {
     pub update_ready: bool,
     pub update_status: String,
     pub fix: Fix,
+    pub spotify: Spotify,
     pub playlists: Playlists,
 }
 
