@@ -103,7 +103,7 @@ listed.
 | datastar-py | 1.0.3 | MIT | <https://pypi.org/project/datastar-py/1.0.3/> |
 | Deprecated | 3.0.1 | MIT | <https://pypi.org/project/Deprecated/3.0.1/> |
 | dnspython | 2.9.2 | ISC | <https://pypi.org/project/dnspython/2.9.2/> |
-| fastapi | 0.169.1 | MIT | <https://pypi.org/project/fastapi/0.169.1/> |
+| fastapi | 0.170.3 | MIT | <https://pypi.org/project/fastapi/0.170.3/> |
 | h11 | 0.16.0 | MIT License | <https://pypi.org/project/h11/0.16.0/> |
 | idna | 3.22 | BSD-3-Clause | <https://pypi.org/project/idna/3.22/> |
 | jaconv | 0.5.0 | MIT License | <https://pypi.org/project/jaconv/0.5.0/> |

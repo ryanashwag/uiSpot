@@ -18,7 +18,7 @@
 
 [Setup]
 AppName={#Name}
-AppVersion=0.2.0
+AppVersion=0.3.0
 AppId={#Name}
 ; Per-user install: no administrator prompt.
 PrivilegesRequired=lowest
