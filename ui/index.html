@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>uiSpot</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <nav aria-label="Screens">
+    <div class="brand">uiSpot</div>
+    <button class="nav" data-screen="downloads">Downloads<span class="working" hidden aria-label="downloading"></span></button>
+    <button class="nav" data-screen="playlists">Playlists</button>
+    <button class="nav" data-screen="settings">Settings</button>
+    <div class="foot">
+      <div class="where">Saving to <span id="folder-name"></span></div>
+      <button class="link" id="open-folder">Open folder</button>
+    </div>
+  </nav>
+
+  <main>
+    <section id="downloads">
+      <form class="find" id="download-form">
+        <input id="query" type="text" placeholder="Paste a Spotify link or type a song name" aria-label="Spotify link or song name" autocomplete="off" spellcheck="false">
+        <select id="format" aria-label="Format">
+          <option>mp3</option><option>m4a</option><option>opus</option><option>flac</option><option>ogg</option><option>wav</option>
+        </select>
+        <button class="primary" id="download">Download</button>
+      </form>
+      <header class="title">
+        <h1>Downloads</h1>
+        <span id="status" role="status"></span>
+        <span id="summary"></span>
+        <button id="cancel" hidden>Cancel</button>
+        <button id="retry-failed" hidden>Retry failed</button>
+      </header>
+      <progress id="progress" max="1" value="0" hidden></progress>
+      <div class="scroll">
+        <p class="empty" id="no-songs"></p>
+        <ul class="grid" id="songs"></ul>
+      </div>
+    </section>
+
+    <section id="fix" hidden>
+      <header class="title">
+        <button id="fix-back" aria-label="Back to downloads">← Back</button>
+        <div class="grow">
+          <h1 id="fix-title"></h1>
+          <div class="muted" id="fix-song"></div>
+        </div>
+      </header>
+      <div class="scroll">
+        <p class="empty" id="fix-status"></p>
+        <ul class="rows" id="matches"></ul>
+      </div>
+      <form id="link-form">
+        <label for="fix-link" class="muted">Or paste your own YouTube, YouTube Music or SoundCloud link</label>
+        <div class="line">
+          <input id="fix-link" type="text" placeholder="https://…" autocomplete="off" spellcheck="false">
+          <button id="use-link">Use this link</button>
+        </div>
+        <div class="danger" id="link-error" role="alert"></div>
+      </form>
+    </section>
+
+    <section id="playlists" hidden>
+      <form class="find" id="add-form">
+        <input id="list-link" type="text" placeholder="Paste a Spotify playlist or album link" aria-label="Spotify playlist or album link" autocomplete="off" spellcheck="false">
+        <button class="primary" id="add">Add</button>
+      </form>
+      <header class="title">
+        <h1>Playlists</h1>
+        <span id="list-message" role="status"></span>
+        <button id="check-all">Check all</button>
+        <button id="sync-all">Sync all</button>
+      </header>
+      <div class="scroll">
+        <p class="empty" id="no-lists">No playlists yet. Paste a link above and press Add.</p>
+        <ul class="grid" id="lists"></ul>
+      </div>
+    </section>
+
+    <section id="playlist" hidden>
+      <header class="title">
+        <button id="list-back" aria-label="Back to playlists">← Back</button>
+        <div class="grow">
+          <h1 id="list-name"></h1>
+          <div class="muted" id="list-info"></div>
+        </div>
+        <button id="list-sync">Sync</button>
+      </header>
+      <div class="scroll">
+        <p class="empty" id="no-list-songs"></p>
+        <ol class="rows" id="list-songs"></ol>
+      </div>
+    </section>
+
+    <section id="settings" hidden>
+      <header class="title"><h1>Settings</h1></header>
+      <div class="scroll">
+        <div class="setting">
+          <div><label for="theme">Appearance</label></div>
+          <select id="theme" data-setting="theme">
+            <option value="system">Match Windows</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </div>
+        <div class="setting">
+          <div><label for="scale">Interface size</label></div>
+          <select id="scale" data-setting="scale">
+            <option value="100">100%</option><option value="125">125%</option><option value="150">150%</option>
+            <option value="175">175%</option><option value="200">200%</option>
+          </select>
+        </div>
+        <div class="setting">
+          <div>Save folder<small id="folder" class="path"></small></div>
+          <button id="choose-folder">Change…</button>
+        </div>
+        <div class="setting">
+          <div><label for="quality">Quality</label><small>Ignored for flac and wav. No choice sounds better than the YouTube source.</small></div>
+          <select id="quality" data-setting="quality">
+            <option value="128k">Standard (128 kbps)</option>
+            <option value="96k">Smaller files (96 kbps)</option>
+            <option value="auto">Match source</option>
+          </select>
+        </div>
+        <div class="setting">
+          <div><label for="name">File names</label><small id="example"></small></div>
+          <select id="name" data-setting="name">
+            <option value="artist-title">Artist - Title</option>
+            <option value="title-artist">Title - Artist</option>
+            <option value="title">Title</option>
+            <option value="artist-folder">Artist folder / Title</option>
+            <option value="artist-album-folder">Artist folder / Album folder / Title</option>
+          </select>
+        </div>
+        <div class="setting">
+          <div><label for="lyrics">Add lyrics to the file</label><small>Not available for every song.</small></div>
+          <input type="checkbox" role="switch" id="lyrics" data-setting="lyrics">
+        </div>
+        <div class="setting">
+          <div><label for="overwrite">Replace songs I already have</label></div>
+          <input type="checkbox" role="switch" id="overwrite" data-setting="overwrite">
+        </div>
+        <div class="setting">
+          <div>About uiSpot<small id="update-status"></small></div>
+          <button id="update">Update</button>
+        </div>
+        <p class="muted" id="busy-note" hidden>Changes apply to the next download, not the one running now.</p>
+        <p class="danger" id="settings-error" role="alert"></p>
+      </div>
+    </section>
+
+    <div class="message" id="message" hidden>
+      <div id="detail" role="alert"></div>
+      <button id="dismiss" aria-label="Dismiss message">✕</button>
+    </div>
+  </main>
+</body>
+</html>

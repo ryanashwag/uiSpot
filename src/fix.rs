@@ -10,10 +10,9 @@ use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
-use slint::{ComponentHandle, ModelRc, VecModel};
 
 use crate::engine::{Control, CREATE_NO_WINDOW};
-use crate::{AppWindow, Match};
+use crate::view::{Match, Ui, View};
 
 /// A search that takes longer than this is stuck.
 const TIME_LIMIT: Duration = Duration::from_secs(90);
@@ -86,7 +85,7 @@ fn length(seconds: u32) -> String {
 }
 
 /// How a match's length compares with the song's, and how much that matters.
-fn difference(song: u32, found: u32) -> (String, i32) {
+fn difference(song: u32, found: u32) -> (String, u8) {
     if song == 0 || found == 0 {
         return ("length unknown".into(), 1);
     }
@@ -123,11 +122,11 @@ struct Candidate {
 fn row(found: Candidate, song: u32) -> Match {
     let (difference, off) = difference(song, found.seconds);
     Match {
-        url: found.url.into(),
-        title: found.title.into(),
-        by: found.by.into(),
-        length: if found.seconds == 0 { "?".into() } else { length(found.seconds).into() },
-        difference: difference.into(),
+        url: found.url,
+        title: found.title,
+        by: found.by,
+        length: if found.seconds == 0 { "?".into() } else { length(found.seconds) },
+        difference,
         off,
         official: found.official,
     }
@@ -147,40 +146,43 @@ impl Search {
         self.control.lock().unwrap().lock().unwrap().cancel();
     }
 
-    pub fn start(&self, ui: &AppWindow, engine: PathBuf, song: String) {
+    pub fn start(&self, ui: &Ui, engine: PathBuf, song: String) {
         self.cancel();
         let control = Arc::<Mutex<Control>>::default();
         *self.control.lock().unwrap() = control.clone();
-        ui.set_matches(ModelRc::default());
-        ui.set_fix_failed(false);
-        ui.set_fix_status("Searching for matches…".into());
+        ui.update(|view| {
+            view.fix.matches.clear();
+            view.fix.failed = false;
+            view.fix.status = "Searching for matches…".into();
+        });
 
-        let (weak, latest) = (ui.as_weak(), self.latest.clone());
+        let (ui, latest) = (ui.clone(), self.latest.clone());
         let this = latest.load(Ordering::SeqCst);
-        let post = move |change: Box<dyn FnOnce(AppWindow) + Send>| {
-            let latest = latest.clone();
-            let _ = weak.upgrade_in_event_loop(move |ui| {
+        let post = move |change: Change| {
+            ui.update(|view| {
                 if latest.load(Ordering::SeqCst) == this {
-                    change(ui);
+                    change(view);
                 }
             });
         };
         thread::spawn(move || {
             if let Err(why) = run(&engine, &song, &control, &post) {
-                post(Box::new(move |ui| {
-                    ui.set_fix_failed(true);
-                    ui.set_fix_status(why.into());
+                post(Box::new(move |view| {
+                    view.fix.failed = true;
+                    view.fix.status = why;
                 }));
             }
         });
     }
 }
 
+type Change = Box<dyn FnOnce(&mut View)>;
+
 fn run(
     engine: &Path,
     song: &str,
     control: &Arc<Mutex<Control>>,
-    post: &impl Fn(Box<dyn FnOnce(AppWindow) + Send>),
+    post: &impl Fn(Change),
 ) -> Result<(), String> {
     let mut command = Command::new(engine);
     command
@@ -218,22 +220,22 @@ fn run(
         let line = String::from_utf8_lossy(&line);
         let Some(json) = line.trim_end().strip_prefix("@@") else { continue };
         match serde_json::from_str(json) {
-            Ok(Event::Status { text }) => post(Box::new(move |ui| ui.set_fix_status(text.into()))),
+            Ok(Event::Status { text }) => post(Box::new(move |view| view.fix.status = text)),
             Ok(Event::Song { title, artists, seconds: s }) => {
                 seconds = s;
-                post(Box::new(move |ui| {
-                    ui.set_fix_title(title.into());
-                    ui.set_fix_artists(artists.into());
-                    ui.set_fix_length(length(s).into());
+                post(Box::new(move |view| {
+                    view.fix.title = title;
+                    view.fix.artists = artists;
+                    view.fix.length = length(s);
                 }));
             }
             Ok(Event::Candidates { items }) => {
                 let rows: Vec<Match> = items.into_iter().map(|c| row(c, seconds)).collect();
-                post(Box::new(move |ui| {
+                post(Box::new(move |view| {
                     if rows.is_empty() {
-                        ui.set_fix_status("No matches found. Paste a link below.".into());
+                        view.fix.status = "No matches found. Paste a link below.".into();
                     }
-                    ui.set_matches(ModelRc::new(VecModel::from(rows)));
+                    view.fix.matches = rows;
                 }));
                 answer = Some(Ok(()));
             }

@@ -243,8 +243,8 @@ texts are in the `licenses` folder next to `uiSpot.exe`.
   libraries listed under "Libraries inside FFmpeg", some of them GPL. The build,
   and its `README.txt` in `licenses/ffmpeg`, come from
   <https://www.gyan.dev/ffmpeg/builds/>.
-- uiSpot uses Slint under the GPL, version 3, so the built app is distributed
-  under that license too.
+- The installer carries Microsoft's WebView2 setup program, under Microsoft's
+  license terms, and runs it only where WebView2 is missing.
 - The source of each component is linked below, at the version shipped where one
   is known. Where a library's version is not stated, and for x264 and x265, whose
   exact commit is not available, the link is to the project. These are the projects' own

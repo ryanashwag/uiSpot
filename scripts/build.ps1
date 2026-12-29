@@ -48,6 +48,18 @@ function Expand-One($zip, $name, $dest) {
 Expand-One $ffmpegZip 'ffmpeg.exe' "$app\tools"
 Expand-One $denoZip 'deno.exe' "$app\tools"
 
+# Draws the window. Part of Windows 11; the installer adds it where it is missing.
+# Microsoft publishes no checksum, so the signature is checked instead.
+$webview = Join-Path $vendor 'MicrosoftEdgeWebview2Setup.exe'
+if (-not (Test-Path $webview)) {
+    Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile "$webview.part.exe" -UseBasicParsing
+    $signature = Get-AuthenticodeSignature "$webview.part.exe"
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+        throw 'The WebView2 installer is not signed by Microsoft'
+    }
+    Move-Item "$webview.part.exe" $webview
+}
+
 # Engine
 & $python -m PyInstaller --noconfirm --clean --onedir --console --name engine `
     --distpath $app --workpath (Join-Path $root 'build') --specpath (Join-Path $root 'build') `

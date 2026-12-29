@@ -1,6 +1,6 @@
 //! Runs the engine process for one job, keeping the list and the window current.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -9,15 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use slint::{Image, Model, Rgba8Pixel, SharedPixelBuffer, VecModel};
-
-use crate::job::{parse_line, Batch, Event, Job, Outcome, Song, State};
+use crate::job::{parse_line, Batch, Event, Job, Outcome, State};
 use crate::system::ProcessTree;
-use crate::{AppWindow, SongRow};
+use crate::view::Ui;
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-/// Twice the size a cover is drawn at, for high-DPI screens.
-const THUMB: u32 = 104;
 
 /// The one engine that may be running for a task, shared with whatever can stop
 /// it: Cancel, closing the window, a time limit.
@@ -70,7 +66,9 @@ impl Control {
 }
 
 pub struct Run {
-    pub ui: slint::Weak<AppWindow>,
+    pub ui: Ui,
+    /// Told when the job is over, with whether anything can be retried.
+    pub ended: Box<dyn FnOnce(bool) + Send>,
     pub job: Arc<Mutex<Job>>,
     pub control: Arc<Mutex<Control>>,
     /// The engine is started once per batch, one after the other.
@@ -80,75 +78,6 @@ pub struct Run {
     /// Format and settings, as engine arguments.
     pub options: Vec<String>,
     pub engine: PathBuf,
-}
-
-/// The cover is left empty; `update_row` keeps the one already shown.
-fn row(song: &Song) -> SongRow {
-    let (status, progress) = match &song.state {
-        State::Waiting => ("Waiting".to_string(), 0.0),
-        State::Active { percent, status } => {
-            (format!("{status} · {percent}%"), f32::from(*percent) / 100.0)
-        }
-        State::Saved => ("Saved".into(), 1.0),
-        State::Skipped => ("Already downloaded".into(), 1.0),
-        State::Failed(why) => {
-            let kept = if song.source.is_some() && song.file.is_some() {
-                " (old file kept)"
-            } else {
-                ""
-            };
-            (format!("Failed{kept}: {}", why.replace(['\r', '\n'], " ")), 0.0)
-        }
-        State::Cancelled => ("Cancelled".into(), 0.0),
-    };
-    SongRow {
-        id: song.id.as_str().into(),
-        title: song.label().into(),
-        artists: song.artists.as_str().into(),
-        status: status.into(),
-        error: match &song.state {
-            State::Failed(why) => why.as_str().into(),
-            _ => Default::default(),
-        },
-        progress,
-        active: matches!(song.state, State::Active { .. }),
-        can_retry: song.state.retryable(),
-        can_fix: song.fixable(),
-        ..Default::default()
-    }
-}
-
-fn model(ui: &AppWindow, f: impl FnOnce(&VecModel<SongRow>)) {
-    if let Some(model) = ui.get_songs().as_any().downcast_ref::<VecModel<SongRow>>() {
-        f(model);
-    }
-}
-
-/// Writes songs into the list, appending new ones.
-pub fn update_rows(ui: &AppWindow, songs: Vec<(usize, Song)>) {
-    model(ui, |model| {
-        let mut new = Vec::new();
-        for (i, song) in songs {
-            let mut row = row(&song);
-            match model.row_data(i) {
-                Some(old) => {
-                    row.cover = old.cover;
-                    row.has_cover = old.has_cover;
-                    model.set_row_data(i, row);
-                }
-                None => new.push(row),
-            }
-        }
-        if !new.is_empty() {
-            model.extend(new);
-        }
-    });
-}
-
-fn thumbnail(path: &Path) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
-    let picture = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
-    let small = picture.thumbnail(THUMB, THUMB).into_rgba8();
-    Some(SharedPixelBuffer::clone_from_slice(small.as_raw(), small.width(), small.height()))
 }
 
 /// A new, uniquely named folder for one job's unfinished songs, so cleanup can
@@ -172,10 +101,6 @@ pub fn remove_staging(staging: &Path) {
 }
 
 impl Run {
-    fn post(&self, f: impl FnOnce(AppWindow) + Send + 'static) {
-        let _ = self.ui.upgrade_in_event_loop(f);
-    }
-
     /// Sends the given rows and the overall progress to the window.
     fn show(&self, job: &Job, changed: &[usize]) {
         let songs: Vec<_> = changed.iter().map(|&i| (i, job.songs[i].clone())).collect();
@@ -186,26 +111,26 @@ impl Run {
         } else {
             format!("{} of {}", counts.finished(), counts.total)
         };
-        self.post(move |ui| {
-            update_rows(&ui, songs);
-            ui.set_progress(overall);
-            ui.set_summary(summary.into());
+        self.ui.update_songs(songs);
+        self.ui.update(|view| {
+            view.progress = overall;
+            view.summary = summary;
         });
     }
 
-    pub fn start(self) {
-        let mut covers = HashMap::new();
+    pub fn start(mut self) {
         let mut outcome = Outcome::Completed;
         for batch in &self.batches {
-            outcome = self.run_batch(batch, &mut covers);
+            outcome = self.run_batch(batch);
             if !matches!(outcome, Outcome::Completed) {
                 break;
             }
         }
-        self.finish(outcome);
+        let ended = std::mem::replace(&mut self.ended, Box::new(|_| {}));
+        ended(self.finish(outcome));
     }
 
-    fn finish(&self, outcome: Outcome) {
+    fn finish(&self, outcome: Outcome) -> bool {
         // Before the window allows another job to use the same staging folder.
         remove_staging(&self.staging);
         let changed = self.job.lock().unwrap().finish(&outcome);
@@ -214,6 +139,7 @@ impl Run {
         self.show(&job, &changed);
         let counts = job.counts();
         let retryable = !job.retryable_ids().is_empty();
+        drop(job);
         let (status, detail) = match outcome {
             Outcome::Completed if counts.total == 0 => ("No songs found".to_string(), None),
             Outcome::Completed if counts.failed == 0 => {
@@ -224,22 +150,19 @@ impl Run {
             Outcome::Cancelled => (format!("Cancelled: {}", counts.summary()), None),
             Outcome::Failed(why) => ("Download failed".into(), Some(why)),
         };
-        self.post(move |ui| {
-            ui.set_status(status.into());
+        self.ui.update(|view| {
+            view.status = status;
             if let Some(detail) = detail {
-                ui.set_detail(detail.into());
+                view.detail = detail;
             }
-            ui.set_has_retryable(retryable);
-            ui.set_cancelling(false);
-            ui.set_busy(false);
+            view.has_retryable = retryable;
+            view.cancelling = false;
+            view.busy = false;
         });
+        retryable
     }
 
-    fn run_batch(
-        &self,
-        batch: &Batch,
-        covers: &mut HashMap<PathBuf, SharedPixelBuffer<Rgba8Pixel>>,
-    ) -> Outcome {
+    fn run_batch(&self, batch: &Batch) -> Outcome {
         let mut command = Command::new(&self.engine);
         // "=" form so a query starting with "-" is not read as an option.
         command
@@ -286,46 +209,21 @@ impl Run {
         for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
             let Some(event) = parse_line(&String::from_utf8_lossy(&line)) else { continue };
             match event {
-                Event::Status { text } => self.post(move |ui| {
-                    if !ui.get_cancelling() {
-                        ui.set_status(text.into());
+                Event::Status { text } => self.ui.update(|view| {
+                    if !view.cancelling {
+                        view.status = text;
                     }
                 }),
                 Event::Songs { songs } => {
                     let mut job = self.job.lock().unwrap();
                     let gone = job.remove_resolved(&batch.queries, &songs);
-                    if !gone.is_empty() {
-                        self.post(move |ui| {
-                            model(&ui, |model| {
-                                for i in gone {
-                                    model.remove(i);
-                                }
-                            })
-                        });
-                    }
+                    self.ui.remove_songs(&gone);
                     let changed = job.add_songs(songs);
                     self.show(&job, &changed);
                 }
                 Event::Cover { id, path } => {
                     let Some(i) = self.job.lock().unwrap().position(&id) else { continue };
-                    // Songs from one album share a cover.
-                    let pixels = match covers.get(&path) {
-                        Some(pixels) => pixels.clone(),
-                        None => {
-                            let Some(pixels) = thumbnail(&path) else { continue };
-                            covers.insert(path, pixels.clone());
-                            pixels
-                        }
-                    };
-                    self.post(move |ui| {
-                        model(&ui, |model| {
-                            if let Some(mut row) = model.row_data(i) {
-                                row.cover = Image::from_rgba8(pixels);
-                                row.has_cover = true;
-                                model.set_row_data(i, row);
-                            }
-                        })
-                    });
+                    self.ui.set_cover(i, &path);
                 }
                 Event::Progress { id, percent, status } => {
                     let mut job = self.job.lock().unwrap();
@@ -339,7 +237,7 @@ impl Run {
                         self.show(&job, &[i]);
                         if let State::Failed(why) = &job.songs[i].state {
                             let detail = format!("{}: {why}", job.songs[i].label());
-                            self.post(move |ui| ui.set_detail(detail.into()));
+                            self.ui.update(|view| view.detail = detail);
                         }
                     }
                 }

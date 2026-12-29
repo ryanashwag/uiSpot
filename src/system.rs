@@ -85,9 +85,9 @@ pub fn only_instance() -> bool {
         error == ERROR_ALREADY_EXISTS || (handle.is_null() && error == ERROR_ACCESS_DENIED)
     };
     if taken {
-        // The class every winit window has; the title alone would also match an
+        // The class name is set in tauri.conf.json; the title alone would also match an
         // Explorer window showing the uiSpot music folder.
-        let (class, title) = (wide("Window Class"), wide("uiSpot"));
+        let (class, title) = (wide("uiSpotWindow"), wide("uiSpot"));
         // SAFETY: NUL-terminated strings; a window that is gone is simply refused.
         unsafe {
             let window = FindWindowW(class.as_ptr(), title.as_ptr());

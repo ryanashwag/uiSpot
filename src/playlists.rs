@@ -6,22 +6,17 @@ use std::io::{BufRead, BufReader, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
 use crate::engine::{Control, CREATE_NO_WINDOW};
 use crate::job::{self, Job};
-use crate::{
-    data_dir, engine_exe, pick, App, AppWindow, PlaylistCard, PlaylistStore, FORMATS, NAMES,
-};
+use crate::view::{Card, Ui};
+use crate::{data_dir, engine_exe, App};
 
-/// Twice the size a cover is drawn at, for high-DPI screens.
-const THUMB: u32 = 320;
 /// A lookup that has not answered by now is stopped.
 const CHECK_LIMIT: Duration = Duration::from_secs(300);
 
@@ -36,6 +31,8 @@ struct Playlist {
     new: usize,
     /// The folder, format and naming `new` was counted with.
     counted_with: String,
+    /// What the list held at the last check, in its own order.
+    songs: Vec<ListSong>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -55,31 +52,38 @@ struct Found {
     #[serde(default)]
     cover: String,
     #[serde(default)]
-    songs: Vec<FoundSong>,
+    songs: Vec<ListSong>,
     #[serde(default)]
     text: String,
 }
 
-#[derive(Deserialize)]
-struct FoundSong {
+/// One song in a saved list.
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct ListSong {
+    title: String,
+    artists: String,
+    /// Already in the save folder.
     have: bool,
+    /// Where its file is, or would be.
+    path: PathBuf,
 }
 
 /// The settings that decide where a song is saved.
 #[derive(Clone)]
 struct Where {
     folder: String,
-    format: &'static str,
-    name: &'static str,
+    format: String,
+    name: String,
 }
 
 impl Where {
-    fn now(ui: &AppWindow) -> Self {
-        Where {
-            folder: ui.get_folder().into(),
-            format: pick(&FORMATS, ui.get_format_index()),
-            name: pick(&NAMES, ui.get_name_index()),
-        }
+    fn now(ui: &Ui) -> Self {
+        ui.read(|view| Where {
+            folder: view.folder.clone(),
+            format: view.format.clone(),
+            name: view.name.clone(),
+        })
     }
 
     fn key(&self) -> String {
@@ -96,18 +100,153 @@ struct State {
     errors: HashMap<String, String>,
     /// Waiting for the running download to end before being checked again.
     synced: Vec<String>,
-    /// Decoded covers, so redrawing the grid does not read every file again.
-    pictures: HashMap<PathBuf, SharedPixelBuffer<Rgba8Pixel>>,
     /// The lookup that is running; cancelled when the app closes.
     control: Control,
 }
 
+#[derive(Clone)]
 pub struct Checker(Arc<Mutex<State>>);
 
 impl Checker {
+    pub fn load() -> Self {
+        let library = data_dir().map(|d| load(&d.join("playlists.json"))).unwrap_or_default();
+        Checker(Arc::new(Mutex::new(State { library, ..Default::default() })))
+    }
+
     /// On closing: stop a lookup that is still running.
     pub fn shut_down(&self) {
         self.0.lock().unwrap().control.cancel();
+    }
+
+    /// The screen was opened: the folder or format may have changed since the last look.
+    pub fn opened(&self, ui: &Ui) {
+        ui.update(|view| view.playlists.message.clear());
+        show(ui, &self.0.lock().unwrap());
+    }
+
+    /// True if the link was accepted.
+    pub fn add(&self, ui: &Ui, link: &str) -> bool {
+        let say = |text: &str| ui.update(|view| view.playlists.message = text.into());
+        let Some(url) = clean_link(link) else {
+            say("That is not a Spotify playlist or album link.");
+            return false;
+        };
+        {
+            let mut state = self.0.lock().unwrap();
+            if state.library.playlists.iter().any(|p| p.url == url) {
+                say("That one is already here.");
+            } else {
+                say("");
+                state.library.playlists.push(Playlist { url: url.clone(), ..Default::default() });
+                save(ui, &state.library);
+            }
+        }
+        check(ui, &self.0, vec![url]);
+        true
+    }
+
+    pub fn songs(&self, url: &str) -> Vec<ListSong> {
+        let state = self.0.lock().unwrap();
+        let found = state.library.playlists.iter().find(|p| p.url == url);
+        found.map(|p| p.songs.clone()).unwrap_or_default()
+    }
+
+    /// The file of a saved song, by its place in the list.
+    pub fn file(&self, url: &str, index: usize) -> Option<PathBuf> {
+        let song = self.songs(url).into_iter().nth(index)?;
+        (song.have && !song.path.as_os_str().is_empty()).then_some(song.path)
+    }
+
+    /// One list was opened: check it if its songs are unknown or out of date.
+    pub fn open(&self, ui: &Ui, url: &str) {
+        let key = Where::now(ui).key();
+        let stale = {
+            let state = self.0.lock().unwrap();
+            state.checking.as_deref() != Some(url)
+                && state
+                    .library
+                    .playlists
+                    .iter()
+                    .any(|p| {
+                    // Lists checked by an older version have no file paths.
+                    let no_path = |s: &ListSong| s.have && s.path.as_os_str().is_empty();
+                    p.url == url
+                        && (p.songs.is_empty() || p.counted_with != key || p.songs.iter().any(no_path))
+                })
+        };
+        if stale {
+            check(ui, &self.0, vec![url.to_string()]);
+        }
+    }
+
+    pub fn remove(&self, ui: &Ui, url: &str) {
+        let mut state = self.0.lock().unwrap();
+        state.queue.retain(|u| u != url);
+        state.errors.remove(url);
+        let list = &mut state.library.playlists;
+        let Some(i) = list.iter().position(|p| p.url == url) else { return };
+        // Only the app's own picture; downloaded songs stay.
+        if let (Some(cover), Some(dir)) = (list.remove(i).cover, covers_dir()) {
+            if is_own_cover(&cover, &dir) {
+                let _ = std::fs::remove_file(cover);
+            }
+        }
+        save(ui, &state.library);
+        show(ui, &state);
+    }
+
+    pub fn check_all(&self, ui: &Ui) {
+        check(ui, &self.0, self.all_urls());
+    }
+
+    pub fn all_urls(&self) -> Vec<String> {
+        self.0.lock().unwrap().library.playlists.iter().map(|p| p.url.clone()).collect()
+    }
+
+    /// Runs the normal download job for these lists. True if it started.
+    pub fn sync(&self, ui: &Ui, app: &App, mut urls: Vec<String>) -> bool {
+        // A short link is only known to be a list once a check has resolved it.
+        urls.retain(|url| !url.starts_with("https://spotify.link/"));
+        if ui.read(|view| view.busy) {
+            return false;
+        }
+        if urls.is_empty() {
+            ui.update(|view| {
+                view.playlists.message =
+                    "Press Check all first, so that the short link can be looked up.".into();
+            });
+            return false;
+        }
+        self.0.lock().unwrap().synced = urls.clone();
+        let mut fresh = Job::default();
+        fresh.add_only = true;
+        *app.job.lock().unwrap() = fresh;
+        ui.clear_songs();
+        let batches = job::batches(urls, 30_000)
+            .into_iter()
+            .map(|queries| job::Batch { queries, extra: Vec::new() })
+            .collect();
+        app.start(ui, batches);
+        true
+    }
+
+    /// Counts the synced lists again once their download is over.
+    pub fn job_ended(&self, ui: &Ui, has_retryable: bool) {
+        let synced = {
+            let mut state = self.0.lock().unwrap();
+            let State { synced, library, .. } = &mut *state;
+            // A list may have been removed while it was being synced.
+            synced.retain(|url| library.playlists.iter().any(|p| p.url == *url));
+            // Kept while songs can still be retried, to recount after that too.
+            if has_retryable {
+                synced.clone()
+            } else {
+                std::mem::take(synced)
+            }
+        };
+        if !synced.is_empty() {
+            check(ui, &self.0, synced);
+        }
     }
 }
 
@@ -164,11 +303,10 @@ fn store(file: &Path, library: &Library) -> std::io::Result<()> {
     std::fs::rename(part, file)
 }
 
-fn save(ui: &AppWindow, library: &Library) {
+fn save(ui: &Ui, library: &Library) {
     let Some(dir) = data_dir() else { return };
     if let Err(e) = store(&dir.join("playlists.json"), library) {
-        ui.global::<PlaylistStore>()
-            .set_message(format!("Could not save your playlists: {e}").into());
+        ui.update(|view| view.playlists.message = format!("Could not save your playlists: {e}"));
     }
 }
 
@@ -194,12 +332,6 @@ fn keep_cover(url: &str, from: &Path) -> Option<PathBuf> {
     Some(to)
 }
 
-fn thumbnail(path: &Path) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
-    let picture = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
-    let small = picture.thumbnail(THUMB, THUMB).into_rgba8();
-    Some(SharedPixelBuffer::clone_from_slice(small.as_raw(), small.width(), small.height()))
-}
-
 /// The line under a card's name, and whether it has new songs.
 fn describe(playlist: &Playlist, key: &str, error: Option<&String>) -> (String, bool) {
     if let Some(error) = error {
@@ -216,17 +348,19 @@ fn describe(playlist: &Playlist, key: &str, error: Option<&String>) -> (String, 
     }
 }
 
+/// When the picture was last written, so a replaced one is loaded again.
+fn modified(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |t| t.as_secs())
+}
+
 /// Rebuilds the grid from the state.
-fn show(ui: &AppWindow, state: &mut State) {
-    for path in state.library.playlists.iter().filter_map(|p| p.cover.as_ref()) {
-        if !state.pictures.contains_key(path) {
-            if let Some(pixels) = thumbnail(path) {
-                state.pictures.insert(path.clone(), pixels);
-            }
-        }
-    }
+fn show(ui: &Ui, state: &State) {
     let key = Where::now(ui).key();
-    let cards: Vec<PlaylistCard> = state
+    let cards: Vec<Card> = state
         .library
         .playlists
         .iter()
@@ -238,21 +372,21 @@ fn show(ui: &AppWindow, state: &mut State) {
             } else if state.queue.contains(&p.url) {
                 info = "Waiting to be checked".into();
             }
-            let pixels = p.cover.as_ref().and_then(|c| state.pictures.get(c)).cloned();
-            PlaylistCard {
-                url: p.url.as_str().into(),
-                name: if p.name.is_empty() { &p.url } else { &p.name }.into(),
-                info: info.into(),
+            Card {
+                url: p.url.clone(),
+                name: if p.name.is_empty() { &p.url } else { &p.name }.clone(),
+                info,
                 has_new: has_new && !checking,
                 checking,
-                has_cover: pixels.is_some(),
-                cover: pixels.map(Image::from_rgba8).unwrap_or_default(),
+                cover: p.cover.as_ref().map(|c| c.display().to_string()),
+                version: p.cover.as_deref().map_or(0, modified),
             }
         })
         .collect();
-    let screen = ui.global::<PlaylistStore>();
-    screen.set_cards(ModelRc::new(VecModel::from(cards)));
-    screen.set_checking(state.checking.is_some());
+    ui.update(|view| {
+        view.playlists.cards = cards;
+        view.playlists.checking = state.checking.is_some();
+    });
 }
 
 /// Asks the engine what is in a list. Always returns within CHECK_LIMIT.
@@ -336,45 +470,42 @@ fn apply(library: &mut Library, url: &str, found: &Found, key: &str) {
         playlist.cover = Some(cover);
     }
     playlist.total = Some(found.songs.len());
+    playlist.songs = found.songs.clone();
     playlist.new = found.songs.iter().filter(|s| !s.have).count();
     playlist.counted_with = key.to_string();
 }
 
 /// Starts checking the next queued list, if none is being checked.
-fn next_check(ui: &AppWindow, state: &Arc<Mutex<State>>) {
+fn next_check(ui: &Ui, state: &Arc<Mutex<State>>) {
     let mut locked = state.lock().unwrap();
     if locked.checking.is_none() && !locked.control.cancelled() {
         if let Some(url) = locked.queue.pop_front() {
             locked.checking = Some(url.clone());
             locked.errors.remove(&url);
-            let (weak, state, place) = (ui.as_weak(), state.clone(), Where::now(ui));
+            let (ui, state, place) = (ui.clone(), state.clone(), Where::now(ui));
             thread::spawn(move || {
                 let answer = look_up(&url, &place, &state);
-                let _ = weak.upgrade_in_event_loop(move |ui| {
-                    {
-                        let mut state = state.lock().unwrap();
-                        state.checking = None;
-                        match answer {
-                            Ok(found) => {
-                                apply(&mut state.library, &url, &found, &place.key());
-                                // The picture files may have been replaced.
-                                state.pictures.clear();
-                                save(&ui, &state.library);
-                            }
-                            Err(why) => {
-                                state.errors.insert(url, why);
-                            }
+                {
+                    let mut state = state.lock().unwrap();
+                    state.checking = None;
+                    match answer {
+                        Ok(found) => {
+                            apply(&mut state.library, &url, &found, &place.key());
+                            save(&ui, &state.library);
+                        }
+                        Err(why) => {
+                            state.errors.insert(url, why);
                         }
                     }
-                    next_check(&ui, &state);
-                });
+                }
+                next_check(&ui, &state);
             });
         }
     }
-    show(ui, &mut locked);
+    show(ui, &locked);
 }
 
-fn check(ui: &AppWindow, state: &Arc<Mutex<State>>, urls: Vec<String>) {
+fn check(ui: &Ui, state: &Arc<Mutex<State>>, urls: Vec<String>) {
     {
         let mut state = state.lock().unwrap();
         for url in urls {
@@ -384,144 +515,6 @@ fn check(ui: &AppWindow, state: &Arc<Mutex<State>>, urls: Vec<String>) {
         }
     }
     next_check(ui, state);
-}
-
-fn all_urls(state: &Mutex<State>) -> Vec<String> {
-    state.lock().unwrap().library.playlists.iter().map(|p| p.url.clone()).collect()
-}
-
-/// Runs the normal download job for these lists on the Home screen.
-fn sync(ui: &AppWindow, app: &App, state: &Mutex<State>, urls: Vec<String>) {
-    // A short link is only known to be a list once a check has resolved it.
-    let mut urls = urls;
-    urls.retain(|url| !url.starts_with("https://spotify.link/"));
-    if ui.get_busy() {
-        return;
-    }
-    if urls.is_empty() {
-        let message = "Press Check all first, so that the short link can be looked up.";
-        ui.global::<PlaylistStore>().set_message(message.into());
-        return;
-    }
-    state.lock().unwrap().synced = urls.clone();
-    ui.global::<PlaylistStore>().set_shown(false);
-    let mut fresh = Job::default();
-    fresh.add_only = true;
-    *app.job.lock().unwrap() = fresh;
-    ui.set_songs(ModelRc::new(VecModel::<crate::SongRow>::default()));
-    let batches = job::batches(urls, 30_000)
-        .into_iter()
-        .map(|queries| job::Batch { queries, extra: Vec::new() })
-        .collect();
-    app.start(ui, batches);
-}
-
-pub fn setup(ui: &AppWindow, app: Rc<App>) -> Checker {
-    let library = data_dir().map(|d| load(&d.join("playlists.json"))).unwrap_or_default();
-    let state = Arc::new(Mutex::new(State { library, ..Default::default() }));
-    let screen = ui.global::<PlaylistStore>();
-
-    screen.on_opened({
-        let (weak, state) = (ui.as_weak(), state.clone());
-        move || {
-            let Some(ui) = weak.upgrade() else { return };
-            ui.global::<PlaylistStore>().set_message("".into());
-            // The folder or format may have changed since the last look.
-            show(&ui, &mut state.lock().unwrap());
-        }
-    });
-
-    screen.on_add({
-        let (weak, state) = (ui.as_weak(), state.clone());
-        move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let screen = ui.global::<PlaylistStore>();
-            let Some(url) = clean_link(&screen.get_link()) else {
-                screen.set_message("That is not a Spotify playlist or album link.".into());
-                return;
-            };
-            {
-                let mut state = state.lock().unwrap();
-                if state.library.playlists.iter().any(|p| p.url == url) {
-                    screen.set_message("That one is already here.".into());
-                } else {
-                    screen.set_message("".into());
-                    state.library.playlists.push(Playlist { url: url.clone(), ..Default::default() });
-                    save(&ui, &state.library);
-                }
-            }
-            screen.set_link("".into());
-            check(&ui, &state, vec![url]);
-        }
-    });
-
-    screen.on_remove({
-        let (weak, state) = (ui.as_weak(), state.clone());
-        move |url| {
-            let Some(ui) = weak.upgrade() else { return };
-            let mut state = state.lock().unwrap();
-            state.queue.retain(|u| u != url.as_str());
-            state.errors.remove(url.as_str());
-            let list = &mut state.library.playlists;
-            let Some(i) = list.iter().position(|p| p.url == url.as_str()) else { return };
-            // Only the app's own picture; downloaded songs stay.
-            if let (Some(cover), Some(dir)) = (list.remove(i).cover, covers_dir()) {
-                if is_own_cover(&cover, &dir) {
-                    let _ = std::fs::remove_file(cover);
-                }
-            }
-            save(&ui, &state.library);
-            show(&ui, &mut state);
-        }
-    });
-
-    screen.on_check_all({
-        let (weak, state) = (ui.as_weak(), state.clone());
-        move || {
-            let Some(ui) = weak.upgrade() else { return };
-            check(&ui, &state, all_urls(&state));
-        }
-    });
-
-    screen.on_sync({
-        let (weak, state, app) = (ui.as_weak(), state.clone(), app.clone());
-        move |url| {
-            let Some(ui) = weak.upgrade() else { return };
-            sync(&ui, &app, &state, vec![url.into()]);
-        }
-    });
-
-    screen.on_sync_all({
-        let (weak, state) = (ui.as_weak(), state.clone());
-        move || {
-            let Some(ui) = weak.upgrade() else { return };
-            sync(&ui, &app, &state, all_urls(&state));
-        }
-    });
-
-    screen.on_job_ended({
-        let (weak, state) = (ui.as_weak(), state.clone());
-        move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let synced = {
-                let mut state = state.lock().unwrap();
-                let State { synced, library, .. } = &mut *state;
-                // A list may have been removed while it was being synced.
-                synced.retain(|url| library.playlists.iter().any(|p| p.url == *url));
-                // Kept while songs can still be retried, to recount after that too.
-                if ui.get_has_retryable() {
-                    synced.clone()
-                } else {
-                    std::mem::take(synced)
-                }
-            };
-            if !synced.is_empty() {
-                check(&ui, &state, synced);
-            }
-        }
-    });
-
-    Checker(state)
 }
 
 #[cfg(test)]
@@ -583,6 +576,8 @@ mod tests {
         };
         apply(&mut library, url, &found, "k");
         let playlist = &library.playlists[0];
+        assert_eq!(playlist.songs.len(), 2);
+        assert!(playlist.songs[0].have && !playlist.songs[1].have);
         assert_eq!(describe(playlist, "k", None), ("2 songs · 1 new".into(), true));
         assert_eq!(describe(playlist, "other", None).0, "2 songs · Not checked");
         assert_eq!(read_answer(b"@@{\"type\":\"error\",\"text\":\"why\"}").err().unwrap(), "why");

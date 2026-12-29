@@ -43,6 +43,7 @@ Source: "..\dist\uiSpot\*"; DestDir: "{app}"; Excludes: "\engine,\uiSpot.exe"; F
 ; Last: replacing this file is what switches to the new engine. Stopped before
 ; that, the old app and its engine are as they were.
 Source: "..\dist\uiSpot\uiSpot.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\vendor\MicrosoftEdgeWebview2Setup.exe"; Flags: dontcopy
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"
@@ -65,11 +66,24 @@ Type: files; Name: "{localappdata}\{#Name}\spotify-session.json"
 Type: files; Name: "{localappdata}\{#Name}\spotify-session.json.*.part"
 Type: files; Name: "{localappdata}\{#Name}\youtube.json"
 Type: dirifempty; Name: "{localappdata}\{#Name}"
+; What WebView2 keeps for the app; the name is the identifier in tauri.conf.json.
+Type: filesandordirs; Name: "{localappdata}\io.github.ryanashwag.uispot"
 
 [Code]
 var
   // The app being updated is version 0.1.0, with its engine in engine\.
   Legacy: Boolean;
+
+// WebView2 draws the window. Microsoft records its version here when installed.
+function HasWebView2: Boolean;
+var
+  Version: String;
+  Key: String;
+begin
+  Key := 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+  Result := (RegQueryStringValue(HKLM, 'SOFTWARE\WOW6432Node\' + Key, 'pv', Version) or
+    RegQueryStringValue(HKCU, 'Software\' + Key, 'pv', Version)) and (Version <> '') and (Version <> '0.0.0.0');
+end;
 
 function IsUpdate: Boolean;
 begin
@@ -104,6 +118,22 @@ begin
     Log('Could not record the engine layout');
 end;
 
+// Returns why the app could not work here, or nothing.
+function AddWebView2: String;
+var
+  Code: Integer;
+begin
+  Result := '';
+  if HasWebView2 then
+    exit;
+  ExtractTemporaryFile('MicrosoftEdgeWebview2Setup.exe');
+  Exec(ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe'), '/silent /install', '',
+    SW_HIDE, ewWaitUntilTerminated, Code);
+  if not HasWebView2 then
+    Result := '{#Name} needs Microsoft WebView2, which could not be installed. ' +
+      'Check your connection and try again.';
+end;
+
 // Runs before anything is changed. A returned message stops the install.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
@@ -114,6 +144,8 @@ begin
   if FileExists(Folder) or (DirExists(Folder) and not FileExists(Folder + '\{#Marker}')) then
     Result := Folder + ' already exists and was not made by {#Name}. ' +
       'Move it elsewhere, or install to another folder.';
+  if Result = '' then
+    Result := AddWebView2;
   Legacy := IsLegacyInstall;
   // Recorded now where there is nothing to move, so that no later stop can lose it.
   if (Result = '') and not Legacy then

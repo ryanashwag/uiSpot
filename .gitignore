@@ -13,3 +13,5 @@ cookies.txt
 settings.json
 playlists.json
 *.log
+# Written by the Tauri build
+/gen/
