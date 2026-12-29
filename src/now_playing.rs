@@ -3,12 +3,10 @@
 //! Windows tells us what Spotify is playing but gives no link and keeps no
 //! history, so the engine finds the link and we remember the song ourselves.
 
-use std::io::{BufRead, BufReader};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -20,7 +18,7 @@ use windows::Media::Control::{
 };
 
 use crate::data_dir;
-use crate::engine::{Control, CREATE_NO_WINDOW};
+use crate::engine::{ask, Control};
 use crate::view::{Spotify, Ui};
 
 /// How often the song is noted while the app is open.
@@ -123,56 +121,35 @@ pub fn watch() {
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Event {
     Found { url: String },
+    /// Comes after `Found`, if there is one.
+    Cover { path: PathBuf },
     Error { text: String },
     Status {},
 }
 
-/// Asks the engine for the track's Spotify link.
-fn find_link(engine: &Path, track: &Track, control: &Mutex<Control>) -> Result<String, String> {
+/// Asks the engine for the track's Spotify link and cover, handing over its answers.
+fn find_link(engine: &Path, track: &Track, control: &Mutex<Control>, mut answer: impl FnMut(Event)) {
     let mut command = Command::new(engine);
     command
         .arg("--match")
         .arg(format!("--query={}", track.title))
         .arg(format!("--artist={}", track.artist))
         .arg(format!("--album={}", track.album))
-        .arg(format!("--seconds={}", track.seconds))
-        .env("PYTHONUTF8", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-    let mut child = {
-        let mut control = control.lock().unwrap();
-        if control.cancelled() {
-            return Err("Cancelled".into());
+        .arg(format!("--seconds={}", track.seconds));
+    let mut answered = false;
+    let ran = ask(&mut command, control, TIME_LIMIT, |json| {
+        if let Ok(event) = serde_json::from_str(json) {
+            answered |= !matches!(event, Event::Status {});
+            answer(event);
         }
-        control.spawn(&mut command).map_err(|e| format!("Could not start the search: {e}"))?
-    };
-
-    let (done, waiting) = mpsc::channel::<()>();
-    let stdout = child.stdout.take().expect("stdout is piped");
-    let answer = thread::scope(|scope| {
-        scope.spawn(move || {
-            if waiting.recv_timeout(TIME_LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
-                control.lock().unwrap().cancel();
-            }
-        });
-        let mut answer = None;
-        for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
-            let line = String::from_utf8_lossy(&line);
-            let Some(json) = line.trim_end().strip_prefix("@@") else { continue };
-            match serde_json::from_str(json) {
-                Ok(Event::Found { url }) => answer = Some(Ok(url)),
-                Ok(Event::Error { text }) => answer = Some(Err(text)),
-                Ok(Event::Status {}) | Err(_) => {}
-            }
-        }
-        drop(done);
-        answer
     });
-    let _ = child.wait();
-    control.lock().unwrap().ended();
-    answer.unwrap_or_else(|| Err("The search stopped or took too long. Try again.".into()))
+    if !answered {
+        let text = match ran {
+            Ok(_) => "The search stopped or took too long. Try again.".into(),
+            Err(e) => format!("Could not start the search: {e}"),
+        };
+        answer(Event::Error { text });
+    }
 }
 
 /// The song to offer and how it was found, or None if Spotify never played one.
@@ -184,13 +161,21 @@ fn song() -> Option<(Track, &'static str)> {
     remembered().map(|track| (track, "Last played on Spotify"))
 }
 
-/// The one search that may be running, and the link it found.
+/// A found song.
+pub struct Found {
+    pub url: String,
+    pub title: String,
+    pub artist: String,
+    pub cover: Option<String>,
+}
+
+/// The one search that may be running, and the song it found.
 #[derive(Default)]
 pub struct Finder {
     control: Mutex<Arc<Mutex<Control>>>,
     /// Counts searches, so a stopped one can no longer change the screen.
     latest: Arc<AtomicU64>,
-    link: Arc<Mutex<Option<String>>>,
+    link: Arc<Mutex<Option<Found>>>,
 }
 
 impl Finder {
@@ -200,8 +185,8 @@ impl Finder {
         *self.link.lock().unwrap() = None;
     }
 
-    /// The link of the song on the screen, once.
-    pub fn take(&self) -> Option<String> {
+    /// The song on the screen, once.
+    pub fn take(&self) -> Option<Found> {
         self.link.lock().unwrap().take()
     }
 
@@ -238,20 +223,34 @@ impl Finder {
                 spotify.details = track.details();
                 spotify.status = "Looking for its link…".into();
             });
-            let answer = find_link(&engine, &track, &control);
-            post(&|spotify| {
-                spotify.finding = false;
-                match &answer {
-                    Ok(url) => {
-                        *link.lock().unwrap() = Some(url.clone());
+            find_link(&engine, &track, &control, |event| {
+                post(&|spotify| match &event {
+                    Event::Found { url } => {
+                        *link.lock().unwrap() = Some(Found {
+                            url: url.clone(),
+                            title: track.title.clone(),
+                            artist: track.artist.clone(),
+                            cover: None,
+                        });
+                        spotify.finding = false;
                         spotify.ready = true;
                         spotify.status = "Is this the song you want?".into();
                     }
-                    Err(why) => {
-                        spotify.failed = true;
-                        spotify.status = why.clone();
+                    Event::Cover { path } => {
+                        let cover = Some(path.display().to_string());
+                        // Gone if the song was taken already.
+                        if let Some(found) = link.lock().unwrap().as_mut() {
+                            found.cover = cover.clone();
+                        }
+                        spotify.cover = cover;
                     }
-                }
+                    Event::Error { text } => {
+                        spotify.finding = false;
+                        spotify.failed = true;
+                        spotify.status = text.clone();
+                    }
+                    Event::Status {} => {}
+                });
             });
         });
     }

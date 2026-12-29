@@ -22,11 +22,16 @@
   <main>
     <section id="downloads">
       <form class="find" id="download-form">
-        <input id="query" type="text" placeholder="Paste a Spotify link or type a song name" aria-label="Spotify link or song name" autocomplete="off" spellcheck="false">
+        <input id="query" type="text" placeholder="Paste a Spotify link or type a song name" aria-label="Spotify link or song name" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="results">
         <select id="format" aria-label="Format">
           <option value="original">Original quality</option><option>mp3</option><option>m4a</option><option>opus</option><option>flac</option><option>ogg</option><option>wav</option>
         </select>
         <button class="primary" id="download">Download</button>
+        <div class="picker" id="picker" hidden>
+          <ul id="results" role="listbox" aria-label="Songs found"></ul>
+          <p class="muted" id="search-status" role="status"></p>
+          <p class="hint muted">Not here? Add the artist’s name, or paste a Spotify link.</p>
+        </div>
       </form>
       <header class="title">
         <h1>Downloads</h1>
@@ -34,11 +39,26 @@
         <span id="summary"></span>
         <button id="cancel" hidden>Cancel</button>
         <button id="retry-failed" hidden>Retry failed</button>
+        <button class="link" id="songs-clear" title="Only tidies this list. Your files stay." hidden>Clear list</button>
       </header>
       <progress id="progress" max="1" value="0" hidden></progress>
-      <div class="scroll">
-        <p class="empty" id="no-songs"></p>
-        <ul class="grid" id="songs"></ul>
+      <div class="columns">
+        <div class="scroll">
+          <p class="empty" id="no-songs"></p>
+          <ul class="grid" id="songs"></ul>
+        </div>
+        <aside id="queue" aria-labelledby="queue-title" hidden>
+          <div class="head">
+            <h2 id="queue-title">Up next</h2>
+            <span class="muted" id="queue-count"></span>
+            <button class="link" id="queue-clear" aria-label="Clear the queue">Clear</button>
+          </div>
+          <div class="paused" id="queue-paused" hidden>
+            <span class="muted">Paused</span>
+            <button class="primary" id="queue-start" aria-label="Start the queue">Start</button>
+          </div>
+          <ul id="queue-rows"></ul>
+        </aside>
       </div>
     </section>
 
@@ -71,7 +91,7 @@
       </header>
       <div class="scroll">
         <div class="found" id="found" hidden>
-          <div class="art" aria-hidden="true">♪</div>
+          <div id="found-cover" aria-hidden="true"></div>
           <div class="grow">
             <div class="muted" id="found-heading"></div>
             <h2 id="found-title"></h2>
@@ -169,10 +189,12 @@
           <div>About uiSpot<small id="update-status"></small></div>
           <button id="update">Update</button>
         </div>
-        <p class="muted" id="busy-note" hidden>Changes apply to the next download, not the one running now.</p>
+        <p class="muted" id="busy-note" hidden>Changes apply to the next download, not the one running now. Queued downloads keep the format they were added with.</p>
         <p class="danger" id="settings-error" role="alert"></p>
       </div>
     </section>
+
+    <div class="only-read" id="announce" role="status"></div>
 
     <div class="message" id="message" hidden>
       <div id="detail" role="alert"></div>

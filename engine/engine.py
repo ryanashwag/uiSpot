@@ -23,12 +23,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import light_imports  # noqa: F401  before anything from spotDL
+from shortlinks import BadLink, resolve
 from spotify_speed import Prefetch, data_file, share_lookups, speed_up_lookups
 from youtube_speed import Handlers, speed_up_search, warm_up
 
 _out = sys.stdout
 _lock = threading.Lock()
 
+OFFLINE = "Could not reach Spotify. Check your internet connection."
 REFUSED = "The YouTube download failed. It may be refusing this connection for now; try Retry."
 # YouTube's refusals come and go, so a failed download is worth repeating.
 ATTEMPTS = 3
@@ -516,7 +518,7 @@ def lookup_error(exc: BaseException) -> str:
     while exc is not None:
         # The names requests and spotapi use when nothing could be reached.
         if type(exc).__name__ in ("RequestError", "ConnectionError", "ProxyError", "ConnectTimeout"):
-            return "Could not reach Spotify. Check your internet connection."
+            return OFFLINE
         exc = exc.__cause__ or exc.__context__
     return "Could not look this up on Spotify."
 
@@ -526,7 +528,9 @@ def look_up_one(query: str):
     from spotdl.utils.search import get_simple_songs, reinit_song
 
     try:
-        found = get_simple_songs([query])
+        found = get_simple_songs([resolve(query)])
+    except BadLink as exc:
+        return [], str(exc)
     except Exception as exc:
         import traceback
 
@@ -666,9 +670,10 @@ def candidates(query: str, limit: int = 12) -> int:
 
 
 def now_playing(title: str, artist: str, album: str, seconds: int) -> int:
-    """Reports the Spotify link of a song known only by name."""
+    """Reports the Spotify link of a song known only by name, then its cover."""
     start_spotdl()
 
+    from lookups import picture
     from match import find
     from spotdl.utils.spotify import SpotifyClient
 
@@ -686,7 +691,11 @@ def now_playing(title: str, artist: str, album: str, seconds: int) -> int:
     if track is None:
         emit(type="error", text="Could not find this exact song on Spotify.")
         return 1
-    emit(type="found", url=f"https://open.spotify.com/track/{track['id']}")
+    url = f"https://open.spotify.com/track/{track['id']}"
+    emit(type="found", url=url)
+    covers = Covers()
+    covers.start([(url, picture((track.get("album") or {}).get("images")))])
+    covers.finish()
     return 0
 
 
@@ -769,6 +778,11 @@ def download(
     pulse.show("lookup", type="status", text="Looking up songs…")
     songs, failures = look_up(queries)
     pulse.stop("lookup")
+    # Nothing at all could be asked: say only that, so that the app can wait
+    # for the connection instead of listing failures.
+    if not songs and failures and all(message == OFFLINE for _, message in failures):
+        emit(type="offline")
+        return 1
     if not songs and not failures:
         emit(type="error", text="Nothing found for that link or name.")
         return 1
@@ -929,13 +943,18 @@ def main() -> int:
     parser.add_argument("--fix", action="store_true")
     parser.add_argument("--replace", help="the file the song was saved as before")
     parser.add_argument("--list-only", action="store_true")  # see playlists.py
+    # The query is a song name; reports the best matches, see lookups.py.
+    parser.add_argument("--search", action="store_true")
+    # Names and pictures of the links given, see lookups.py.
+    parser.add_argument("--describe", action="store_true")
     # The query is a song title; reports its Spotify link instead of downloading.
     parser.add_argument("--match", action="store_true")
     parser.add_argument("--artist", default="")
     parser.add_argument("--album", default="")
     parser.add_argument("--seconds", type=int, default=0)
     args = parser.parse_args()
-    if not (args.candidates or args.match) and not (args.out and args.staging):
+    asking = args.candidates or args.match or args.search or args.describe
+    if not asking and not (args.out and args.staging):
         parser.error("--out and --staging are required")
 
     # Keep library chatter off the event stream, and never let an odd character
@@ -948,6 +967,13 @@ def main() -> int:
             return candidates(args.query[0])
         if args.match:
             return now_playing(args.query[0], args.artist, args.album, args.seconds)
+        if args.search or args.describe:
+            import lookups
+
+            engine = sys.modules[__name__]
+            if args.search:
+                return lookups.search(engine, args.query[0])
+            return lookups.describe(engine, args.query)
         if args.list_only:
             from playlists import list_playlist
 

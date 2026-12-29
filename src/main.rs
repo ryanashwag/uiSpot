@@ -1,10 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod describe;
 mod engine;
+mod files;
 mod fix;
 mod job;
+mod links;
 mod now_playing;
 mod playlists;
+mod queue;
+mod search;
 mod system;
 mod view;
 mod zoom;
@@ -22,8 +27,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, Theme, WebviewWindow, WindowEvent};
 
-use engine::{Control, Run};
+use engine::{Control, Ended, Run};
 use job::{Batch, Job};
+use queue::{Item, Queue, Turns};
 use view::{Fix, Snapshot, Ui, View};
 
 /// The choices offered for each setting; the first is the default.
@@ -128,6 +134,10 @@ fn data_dir() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("uiSpot"))
 }
 
+fn queue_file() -> Option<PathBuf> {
+    Some(data_dir()?.join("queue.json"))
+}
+
 fn settings_file() -> Option<PathBuf> {
     Some(data_dir()?.join("settings.json"))
 }
@@ -143,9 +153,8 @@ fn read_settings(file: &Path) -> Result<Settings, String> {
     // Some editors start a file with a byte order mark.
     let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
     serde_json::from_slice(text).map_err(|e| {
-        let aside = file.with_extension("damaged.json");
-        match std::fs::rename(file, &aside) {
-            Ok(()) => format!(
+        match files::set_aside(file) {
+            Ok(aside) => format!(
                 "Your settings could not be read ({e}). The file was renamed to {}.",
                 aside.display()
             ),
@@ -255,13 +264,18 @@ fn engine_in(dir: &Path, build: u64) -> PathBuf {
     }
 }
 
-/// The list and the one job that may be running over it.
+/// The list, the one job that may be running over it, and what waits.
 struct App {
+    handle: AppHandle,
     /// The unfinished-songs folder of the latest job.
     staging: Mutex<PathBuf>,
     job: Arc<Mutex<Job>>,
     control: Mutex<Arc<Mutex<Control>>>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
+    /// Locked first: before the job, the control and the screen.
+    turns: Mutex<Turns>,
+    describer: describe::Describer,
+    lookup: search::Search,
     search: fix::Search,
     /// The song the Fix screen is about.
     fixing: Mutex<String>,
@@ -274,12 +288,14 @@ struct App {
 }
 
 impl App {
-    fn start(&self, ui: &Ui, batches: Vec<Batch>) {
+    /// Starts job number `number`. Only with `turns` locked, so that the job
+    /// cannot end before its thread is noted.
+    fn start(&self, ui: &Ui, number: u64, mut batches: Vec<Batch>, asked: bool) {
         let control = Arc::<Mutex<Control>>::default();
         *self.control.lock().unwrap() = control.clone();
-        let add_only = self.job.lock().unwrap().add_only;
-        let (folder, options) = ui.update(|view| {
+        let (folder, quality, name, lyrics, overwrite) = ui.update(|view| {
             view.busy = true;
+            view.job = number;
             view.cancelling = false;
             view.has_retryable = false;
             view.update_ready = false;
@@ -287,61 +303,158 @@ impl App {
             view.progress = 0.0;
             view.summary.clear();
             view.status = "Starting…".into();
-            view.detail.clear();
-            let options = engine_options(
-                &view.format,
-                &view.quality,
-                &view.name,
-                view.lyrics,
-                view.overwrite && !add_only,
-            );
-            (PathBuf::from(&view.folder), options)
+            // Moving on by itself, what went wrong before stays to be read.
+            if asked {
+                view.detail.clear();
+            }
+            let folder = PathBuf::from(&view.folder);
+            (folder, view.quality.clone(), view.name.clone(), view.lyrics, view.overwrite)
         });
+        for batch in &mut batches {
+            let replace = overwrite && !batch.add_only;
+            let options = engine_options(&batch.format, &quality, &name, lyrics, replace);
+            batch.extra.extend(options);
+        }
         self.job.lock().unwrap().folder = folder.clone();
         let staging = engine::new_staging(&folder);
         *self.staging.lock().unwrap() = staging.clone();
-        let (checker, after) = (self.checker.clone(), ui.clone());
+        let handle = self.handle.clone();
         let run = Run {
             ui: ui.clone(),
-            ended: Box::new(move |retryable| checker.job_ended(&after, retryable)),
+            ended: Box::new(move |ended| {
+                let (app, ui) = (handle.state::<App>(), handle.state::<Ui>());
+                app.job_ended(&ui, number, ended);
+            }),
             job: self.job.clone(),
             control,
             batches,
             folder,
             staging,
-            options,
             engine: engine_exe(),
         };
         *self.worker.lock().unwrap() = Some(thread::spawn(move || run.start()));
     }
 
-    /// A new download, which replaces the list. True if it started.
-    fn download(&self, ui: &Ui, query: String) -> bool {
-        if query.is_empty() || ui.read(|view| view.busy) {
+    /// Starts the next one in the queue, if it may. `asked`: the user started it.
+    fn advance(&self, ui: &Ui, turns: &mut Turns, asked: bool) -> bool {
+        let Some((number, item)) = turns.next() else { return false };
+        self.job.lock().unwrap().begin();
+        let batch = Batch::new(vec![item.url], &item.format, false);
+        self.start(ui, number, vec![batch], asked);
+        true
+    }
+
+    /// Writes the queue to disk and shows it.
+    fn publish(&self, ui: &Ui, turns: &Turns) {
+        if let Some(Err(e)) = queue_file().map(|file| turns.queue.save(&file)) {
+            ui.update(|view| view.detail = format!("Could not save your queue: {e}"));
+        }
+        ui.set_queue(turns.queue.view());
+    }
+
+    fn job_ended(&self, ui: &Ui, number: u64, ended: Ended) {
+        {
+            let mut turns = self.turns.lock().unwrap();
+            let item = turns.queue.running().map(str::to_string);
+            // Closing, the link stays in the queue file.
+            if !turns.end(number, ended.offline) {
+                return;
+            }
+            let paused = ended.offline && item.is_some();
+            if paused {
+                let why = "Could not reach Spotify, so the queue is paused. Check your \
+                           internet connection, then press Start.";
+                ui.update(|view| view.detail = why.into());
+            } else if let (Some(item), Some(why)) = (item, ended.why) {
+                ui.update(|view| view.detail = format!("{item}: {why}"));
+            }
+            // The window stays busy from one job to the next.
+            if !self.advance(ui, &mut turns, false) {
+                ui.update(|view| {
+                    view.busy = false;
+                    if paused {
+                        view.status = "Paused".into();
+                    }
+                });
+            }
+            self.publish(ui, &turns);
+        }
+        self.checker.job_ended(ui, ended.sync_waiting, ended.synced);
+        self.describer.kick(&self.handle);
+    }
+
+    /// Puts links in the queue, starting at once if nothing is in the way.
+    /// Returns how many were added.
+    fn add(&self, ui: &Ui, items: Vec<Item>) -> usize {
+        let added = {
+            let mut turns = self.turns.lock().unwrap();
+            if turns.closing() {
+                return 0;
+            }
+            let idle = !turns.busy();
+            let added = turns.queue.add(items);
+            if added > 0 && idle {
+                turns.queue.resume();
+                self.advance(ui, &mut turns, true);
+            }
+            self.publish(ui, &turns);
+            added
+        };
+        self.describer.kick(&self.handle);
+        added
+    }
+
+    /// Starts a job that is not from the queue, if none is running. `prepare`
+    /// sets up the list and says what to run.
+    fn run_now(&self, ui: &Ui, prepare: impl FnOnce(&mut Job) -> Option<Vec<Batch>>) -> bool {
+        let mut turns = self.turns.lock().unwrap();
+        if turns.busy() || turns.closing() {
             return false;
+        }
+        let Some(batches) = prepare(&mut self.job.lock().unwrap()) else { return false };
+        let Some(number) = turns.claim() else { return false };
+        self.start(ui, number, batches, true);
+        true
+    }
+
+    /// Empties the list on the screen. The files stay.
+    fn clear_songs(&self, ui: &Ui) {
+        let turns = self.turns.lock().unwrap();
+        if turns.busy() || turns.closing() {
+            return;
         }
         *self.job.lock().unwrap() = Job::default();
         ui.clear_songs();
-        self.start(ui, vec![Batch { queries: vec![query], extra: Vec::new() }]);
-        true
+        ui.update(|view| {
+            view.status.clear();
+            view.has_retryable = false;
+        });
+    }
+
+    /// Stops job `number`, if it is still the one running.
+    fn cancel(&self, ui: &Ui, number: u64) {
+        let turns = self.turns.lock().unwrap();
+        if !turns.is_current(number) {
+            return;
+        }
+        ui.update(|view| {
+            view.cancelling = true;
+            view.status = "Cancelling…".into();
+        });
+        self.control.lock().unwrap().lock().unwrap().cancel();
     }
 
     /// Re-runs the failed or cancelled songs among `ids`, updating their rows.
     fn retry(&self, ui: &Ui, ids: Vec<String>) {
-        if ui.read(|view| view.busy) {
-            return;
-        }
         let folder = PathBuf::from(ui.read(|view| view.folder.clone()));
-        let (batches, songs): (_, Vec<_>) = {
-            let mut job = self.job.lock().unwrap();
+        self.run_now(ui, |job| {
             let rows: Vec<usize> = job.start_retry(&ids).into_iter().map(|(i, _)| i).collect();
-            (job.plan(&rows, &folder), rows.iter().map(|&i| (i, job.songs[i].clone())).collect())
-        };
-        if songs.is_empty() {
-            return;
-        }
-        ui.update_songs(songs);
-        self.start(ui, batches);
+            if rows.is_empty() {
+                return None;
+            }
+            ui.update_songs(rows.iter().map(|&i| (i, job.songs[i].clone())).collect());
+            Some(job.plan(&rows, &folder))
+        });
     }
 
     /// Opens the Fix screen for a finished song and searches for other audio.
@@ -381,26 +494,31 @@ impl App {
             Err(e) => return ui.update(|view| view.fix.link_error = e.into()),
         };
         self.close_fix(ui);
-        let folder = PathBuf::from(ui.read(|view| view.folder.clone()));
-        let (batches, songs) = {
-            let mut job = self.job.lock().unwrap();
-            let Some(i) = job.start_fix(&self.fixing.lock().unwrap(), link) else { return };
-            (job.plan(&[i], &folder), vec![(i, job.songs[i].clone())])
-        };
-        ui.update_songs(songs);
-        self.start(ui, batches);
+        let (folder, format) =
+            ui.read(|view| (PathBuf::from(&view.folder), view.format.clone()));
+        let id = self.fixing.lock().unwrap().clone();
+        self.run_now(ui, |job| {
+            let i = job.start_fix(&id, link, &format)?;
+            ui.update_songs(vec![(i, job.songs[i].clone())]);
+            Some(job.plan(&[i], &folder))
+        });
     }
 
     /// On closing: stop a running download and remove what it left half-written.
     fn shut_down(&self) {
+        // First, so that no ending job starts the next one.
+        let worker = {
+            let mut turns = self.turns.lock().unwrap();
+            turns.close();
+            self.control.lock().unwrap().lock().unwrap().cancel();
+            self.worker.lock().unwrap().take()
+        };
         self.checker.shut_down();
         self.finder.cancel();
         self.search.cancel();
-        let Some(worker) = self.worker.lock().unwrap().take() else { return };
-        if worker.is_finished() {
-            return;
-        }
-        self.control.lock().unwrap().lock().unwrap().cancel();
+        self.lookup.stop();
+        self.describer.shut_down();
+        let Some(worker) = worker else { return };
         // The job cleans up after itself; do it here if it cannot finish in time.
         for _ in 0..100 {
             if worker.is_finished() {
@@ -471,9 +589,100 @@ fn ready(window: WebviewWindow) {
     let _ = window.show();
 }
 
+/// What became of the text in the box.
+#[derive(Serialize, Default)]
+struct Submitted {
+    /// It was taken, so the box can be emptied.
+    clear: bool,
+    /// For screen readers.
+    announce: String,
+}
+
+/// The Download or Add button: links are queued, anything else is searched for.
 #[tauri::command]
-fn download(app: State<App>, ui: State<Ui>, query: String) {
-    app.download(&ui, query.trim().to_string());
+fn download(app: State<App>, ui: State<Ui>, query: String) -> Submitted {
+    let found = match links::parse(&query) {
+        links::Parsed::Nothing => return Submitted::default(),
+        links::Parsed::Name(name) => {
+            app.lookup.start(&ui, engine_exe(), name);
+            return Submitted::default();
+        }
+        links::Parsed::Links(found) => found,
+    };
+    app.lookup.close(&ui);
+    let format = ui.read(|view| view.format.clone());
+    let item = |url: &String| Item { url: url.clone(), format: format.clone(), ..Default::default() };
+    let added = app.add(&ui, found.links.iter().map(item).collect());
+    let report = links::report(&found, added, found.links.len() - added);
+    let announce = if report.is_empty() {
+        format!("Added {added} to the downloads.")
+    } else {
+        ui.update(|view| view.detail = report);
+        String::new()
+    };
+    Submitted { clear: added > 0, announce }
+}
+
+/// One of the songs found by name was picked.
+#[tauri::command]
+fn search_pick(app: State<App>, ui: State<Ui>, url: String) -> Submitted {
+    // Only what is on the screen, whatever the page sends.
+    let (format, hit) = ui.read(|view| {
+        let hit = view.search.results.iter().find(|hit| hit.url == url).cloned();
+        (view.format.clone(), hit)
+    });
+    let Some(hit) = hit else { return Submitted::default() };
+    app.lookup.close(&ui);
+    let name = hit.title.clone();
+    let item = Item {
+        url: hit.url,
+        format,
+        name: hit.title,
+        detail: hit.artists,
+        cover: hit.cover,
+        ..Default::default()
+    };
+    if app.add(&ui, vec![item]) == 0 {
+        ui.update(|view| view.detail = "Already waiting in the queue.".into());
+        return Submitted::default();
+    }
+    Submitted { clear: true, announce: format!("Added {name} to the downloads.") }
+}
+
+#[tauri::command]
+fn search_close(app: State<App>, ui: State<Ui>) {
+    app.lookup.close(&ui);
+}
+
+#[tauri::command]
+fn queue_remove(app: State<App>, ui: State<Ui>, id: u64) {
+    let mut turns = app.turns.lock().unwrap();
+    turns.queue.remove(id);
+    app.publish(&ui, &turns);
+}
+
+#[tauri::command]
+fn queue_clear(app: State<App>, ui: State<Ui>) {
+    {
+        let mut turns = app.turns.lock().unwrap();
+        turns.queue.clear();
+        app.publish(&ui, &turns);
+    }
+    app.describer.cancel();
+}
+
+#[tauri::command]
+fn songs_clear(app: State<App>, ui: State<Ui>) {
+    app.clear_songs(&ui);
+}
+
+/// The Start button of a paused queue.
+#[tauri::command]
+fn queue_start(app: State<App>, ui: State<Ui>) {
+    let mut turns = app.turns.lock().unwrap();
+    turns.queue.resume();
+    app.advance(&ui, &mut turns, true);
+    app.publish(&ui, &turns);
 }
 
 /// The From Spotify screen was opened, or Check again pressed.
@@ -488,13 +697,30 @@ fn spotify_leave(app: State<App>) {
     app.finder.cancel();
 }
 
-/// Downloads the song that was found. True if it started.
+/// Downloads the song that was found, or queues it. True if it started at once.
 #[tauri::command]
 fn spotify_download(app: State<App>, ui: State<Ui>) -> bool {
-    if ui.read(|view| view.busy) {
-        return false;
+    let Some(found) = app.finder.take() else { return false };
+    let busy = ui.read(|view| view.busy);
+    let format = ui.read(|view| view.format.clone());
+    let item = Item {
+        url: found.url,
+        format,
+        name: found.title,
+        detail: found.artist,
+        cover: found.cover,
+        ..Default::default()
+    };
+    let added = app.add(&ui, vec![item]) > 0;
+    let started = added && !busy;
+    if !started {
+        ui.update(|view| {
+            view.spotify.ready = false;
+            view.spotify.status =
+                if added { "Added to the queue." } else { "Already waiting in the queue." }.into();
+        });
     }
-    app.finder.take().is_some_and(|link| app.download(&ui, link))
+    started
 }
 
 #[tauri::command]
@@ -509,15 +735,8 @@ fn retry_failed(app: State<App>, ui: State<Ui>) {
 }
 
 #[tauri::command]
-fn cancel(app: State<App>, ui: State<Ui>) {
-    if !ui.read(|view| view.busy) {
-        return;
-    }
-    ui.update(|view| {
-        view.cancelling = true;
-        view.status = "Cancelling…".into();
-    });
-    app.control.lock().unwrap().lock().unwrap().cancel();
+fn cancel(app: State<App>, ui: State<Ui>, job: u64) {
+    app.cancel(&ui, job);
 }
 
 #[tauri::command]
@@ -793,8 +1012,15 @@ fn setup(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     now_playing::watch();
-    handle.manage(Ui::new(handle.clone(), view));
+    let queue = queue_file().map(|file| Queue::load(&file, &FORMATS)).unwrap_or_default();
+    let ui = Ui::new(handle.clone(), view);
+    ui.set_queue(queue.view());
+    handle.manage(ui);
     handle.manage(App {
+        handle: handle.clone(),
+        turns: Mutex::new(Turns::new(queue)),
+        describer: Default::default(),
+        lookup: Default::default(),
         staging: Mutex::default(),
         job: Arc::default(),
         control: Mutex::default(),
@@ -806,6 +1032,8 @@ fn setup(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         offered: Mutex::default(),
         updating: Mutex::default(),
     });
+    // Names still missing for what was waiting.
+    handle.state::<App>().describer.kick(handle);
     Ok(())
 }
 
@@ -818,6 +1046,12 @@ fn main() {
             snapshot,
             ready,
             download,
+            search_pick,
+            search_close,
+            queue_remove,
+            queue_clear,
+            songs_clear,
+            queue_start,
             spotify_find,
             spotify_leave,
             spotify_download,

@@ -75,7 +75,7 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn().map(drop)
 }
 
-fn length(seconds: u32) -> String {
+pub fn length(seconds: u32) -> String {
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if hours > 0 {
         format!("{hours}:{minutes:02}:{seconds:02}")

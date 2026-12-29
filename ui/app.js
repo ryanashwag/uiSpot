@@ -71,10 +71,17 @@ function songTile(song) {
     cover.append(bar);
   }
   const actions = el("div", "actions");
-  if (!view.busy && !view.fix.open) {
-    if (song.canRetry) actions.append(button("Retry", `Retry ${song.title}`, () => invoke("retry", { id: song.id })));
-    if (song.canFix) actions.append(button("Fix", `Fix ${song.title}`, () => invoke("fix_open", { id: song.id })));
-  }
+  // Hidden by the list while a job is running.
+  const idle = (text, command) => {
+    const node = button(text, `${text} ${song.title}`, () => {
+      stay = command === "retry";
+      invoke(command, { id: song.id });
+    });
+    node.className = "idle";
+    actions.append(node);
+  };
+  if (song.canRetry) idle("Retry", "retry");
+  if (song.canFix) idle("Fix", "fix_open");
   if (song.hasFile && !song.active) {
     const open = (show) => invoke("song_file", { id: song.id, show });
     actions.prepend(
@@ -115,16 +122,221 @@ function drawSong(index) {
   drawEmpty();
 }
 
-function drawSongs() {
-  songs.forEach((_, i) => drawSong(i));
-  drawEmpty();
+// A new download goes below the earlier ones, so its first song is brought into
+// view: when the user started it, or was at the end of the list anyway.
+let follow = false;
+let revealing;
+// Retry and Fix are about a song already in front of the user.
+let stay = false;
+
+function followNew(before) {
+  if (!view.busy || (before?.busy && before.job === view.job)) return;
+  const list = $("songs").parentElement;
+  const atEnd = list.clientHeight > 0 && list.scrollTop + list.clientHeight >= list.scrollHeight - 40;
+  follow = !stay && (!before?.busy || atEnd);
+  stay = false;
+}
+
+function reveal(index) {
+  if (!follow) return;
+  follow = false;
+  // Once the rest of its songs are there, so that it can go to the top.
+  revealing = setTimeout(() => {
+    const list = $("songs").parentElement;
+    if (!tiles[index] || !list.clientHeight) return;
+    const [tile, room] = [tiles[index], list].map((node) => node.getBoundingClientRect());
+    const middle = (tile.top + tile.bottom) / 2;
+    if (middle < room.top || middle > room.bottom) list.scrollTop += tile.top - room.top - 4;
+  }, 150);
+}
+
+function useAudio(url) {
+  stay = true;
+  invoke("fix_use", { url });
+}
+
+// Whoever scrolls away is left there.
+for (const act of ["wheel", "pointerdown", "keydown"]) {
+  $("songs").parentElement.addEventListener(act, () => {
+    follow = false;
+    clearTimeout(revealing);
+  }, { passive: true });
 }
 
 function drawEmpty() {
+  $("songs-clear").hidden = !songs.length || Boolean(view?.busy);
   $("no-songs").hidden = songs.length > 0;
   $("no-songs").textContent = view?.busy
     ? "Looking up songs…"
     : "No songs yet. Paste a link above and press Download.";
+}
+
+// ---- The box: links and names go to Rust, names come back as a list to pick from.
+
+let highlighted = 0;
+let drawnResults = "";
+// Something was sent off, though its list may not be on screen yet.
+let asked = false;
+
+const announce = (text) => { $("announce").textContent = text; };
+
+function emptyBox() {
+  $("query").value = "";
+  $("download").disabled = true;
+}
+
+function taken(answer) {
+  if (answer.clear) emptyBox();
+  if (answer.announce) announce(answer.announce);
+}
+
+function closeSearch() {
+  if (view.search.open || asked) invoke("search_close");
+  asked = false;
+}
+
+async function pick(url) {
+  taken(await invoke("search_pick", { url }));
+  $("query").focus();
+}
+
+function highlight(index) {
+  const options = $("results").children;
+  highlighted = Math.max(0, Math.min(index, options.length - 1));
+  [...options].forEach((option, i) => option.setAttribute("aria-selected", i === highlighted));
+  const current = options[highlighted];
+  if (current) {
+    $("query").setAttribute("aria-activedescendant", current.id);
+    current.scrollIntoView({ block: "nearest" });
+  } else {
+    $("query").removeAttribute("aria-activedescendant");
+  }
+}
+
+function drawSearch() {
+  const { search } = view;
+  const open = search.open && screen === "downloads" && !view.fix.open;
+  $("picker").hidden = !open;
+  $("query").setAttribute("aria-expanded", open);
+  $("search-status").textContent = search.status;
+  $("search-status").hidden = !search.status;
+  const key = JSON.stringify(search.results);
+  if (key !== drawnResults) {
+    // A cover arriving must not move the highlight.
+    const same = $("results").dataset.urls === search.results.map((hit) => hit.url).join();
+    drawnResults = key;
+    $("results").dataset.urls = search.results.map((hit) => hit.url).join();
+    $("results").replaceChildren(...search.results.map((hit, i) => {
+      const row = el("li");
+      row.id = `result-${i}`;
+      row.setAttribute("role", "option");
+      const what = el("div", "grow");
+      const details = [hit.artists, hit.album].filter(Boolean).join(" · ");
+      what.append(el("div", "", hit.title), el("small", "", details));
+      row.title = `${hit.title} · ${details}`;
+      row.append(art(hit.cover), what, el("span", "muted", hit.length));
+      // Keeps the keyboard in the box.
+      row.addEventListener("mousedown", (e) => e.preventDefault());
+      row.addEventListener("mousemove", () => highlight(i));
+      row.addEventListener("click", () => pick(hit.url));
+      return row;
+    }));
+    highlight(same ? highlighted : 0);
+  }
+  if (!open) $("query").removeAttribute("aria-activedescendant");
+}
+
+async function submit() {
+  const { search } = view;
+  // With the list open nothing happens until a song is picked.
+  if (search.open && (search.results.length || search.status === "Searching…")) return;
+  if (!$("query").value.trim()) return;
+  asked = true;
+  taken(await invoke("download", { query: $("query").value }));
+}
+
+$("query").addEventListener("keydown", (e) => {
+  if (!(view.search.open || asked) || e.isComposing) return;
+  if (e.key === "Escape") {
+    e.stopPropagation();
+    e.preventDefault();
+    closeSearch();
+  } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    highlight(highlighted + (e.key === "ArrowDown" ? 1 : -1));
+  } else if (e.key === "Enter" && view.search.results.length) {
+    e.preventDefault();
+    if (!e.repeat) pick(view.search.results[highlighted].url);
+  }
+});
+$("query").addEventListener("input", closeSearch);
+// A one-line box would drop the line breaks and glue a pasted list together.
+$("query").addEventListener("paste", (e) => {
+  const text = e.clipboardData.getData("text");
+  if (!/[\r\n]/.test(text)) return;
+  e.preventDefault();
+  document.execCommand("insertText", false, text.trim().replace(/\s*[\r\n]+\s*/g, " "));
+});
+document.addEventListener("pointerdown", (e) => {
+  if (!e.target.closest("#download-form")) closeSearch();
+});
+$("download-form").addEventListener("focusout", (e) => {
+  if (e.relatedTarget && !$("download-form").contains(e.relatedTarget)) closeSearch();
+});
+
+// ---- Up next
+
+let queue = { items: [], paused: false };
+const queueRows = new Map(); // id -> { key, node }
+
+function queueRow(item) {
+  const node = el("li");
+  const what = el("div", "grow");
+  const name = el("div", "", item.name);
+  const detail = el("small", "", item.detail);
+  name.title = item.name;
+  detail.title = item.detail;
+  what.append(name, detail);
+  const remove = button("✕", `Remove ${item.name} from the queue`, () => invoke("queue_remove", { id: item.id }));
+  remove.className = "remove";
+  node.append(art(item.cover), what, remove);
+  return node;
+}
+
+function drawQueue() {
+  const { items, paused } = queue;
+  const list = $("queue-rows");
+  // Where the keyboard is, to put it back after rows move.
+  const held = $("queue").contains(document.activeElement) ? document.activeElement : null;
+  const at = [...list.children].findIndex((row) => row.contains(held));
+
+  $("queue").hidden = items.length === 0;
+  $("queue-count").textContent = items.length;
+  $("queue-paused").hidden = !paused;
+
+  const nodes = items.map((item) => {
+    const key = JSON.stringify(item);
+    let row = queueRows.get(item.id);
+    if (row?.key !== key) queueRows.set(item.id, (row = { key, node: queueRow(item) }));
+    return row.node;
+  });
+  for (const id of queueRows.keys()) {
+    if (!items.some((item) => item.id === id)) queueRows.delete(id);
+  }
+  const same = nodes.length === list.children.length && nodes.every((node, i) => node === list.children[i]);
+  if (!same) list.replaceChildren(...nodes);
+
+  if (!held) return;
+  if (held.isConnected && !held.closest("[hidden]")) {
+    if (document.activeElement !== held) held.focus();
+    return;
+  }
+  // The row under the keyboard is gone: take the one now in its place.
+  const label = held.getAttribute("aria-label");
+  const next =
+    list.querySelector(`[aria-label="${CSS.escape(label)}"]`) ??
+    list.children[Math.min(Math.max(at, 0), list.children.length - 1)]?.querySelector("button");
+  (next ?? $("query")).focus();
 }
 
 // ---- Fix match and playlists: rebuilt only when what they show changes.
@@ -145,7 +357,7 @@ function drawMatches() {
       what,
       length,
       button("Listen", `Listen to ${match.title}`, () => invoke("fix_listen", { url: match.url })),
-      button("Use", `Use ${match.title}`, () => invoke("fix_use", { url: match.url })),
+      button("Use", `Use ${match.title}`, () => useAudio(match.url)),
     );
     return row;
   }));
@@ -280,10 +492,12 @@ function draw(next) {
     ? "Not used while the format is Original quality, which keeps YouTube's sound as it is."
     : "Ignored for flac and wav. No choice sounds better than the YouTube source.";
 
-  $("query").disabled = busy;
-  $("format").disabled = busy;
-  $("download").textContent = busy ? "Working…" : "Download";
-  $("download").disabled = busy || !$("query").value.trim();
+  $("query").placeholder = busy
+    ? "Add another link or song name"
+    : "Paste a Spotify link or type a song name";
+  $("download").textContent = busy ? "Add" : "Download";
+  $("download").disabled = !$("query").value.trim();
+  drawSearch();
   $("status").textContent = view.status;
   $("status").title = view.status;
   $("summary").textContent = busy ? view.summary : "";
@@ -293,8 +507,9 @@ function draw(next) {
   $("progress").hidden = !busy;
   $("progress").value = view.progress;
 
+  followNew(before);
   // The buttons on each song depend on whether a job is running.
-  if (!before || before.busy !== busy || before.fix.open !== fix.open) drawSongs();
+  $("songs").classList.toggle("busy", busy || fix.open);
   drawEmpty();
 
   $("fix-title").textContent = `Fix: ${fix.title}`;
@@ -311,12 +526,14 @@ function draw(next) {
   $("found").hidden = !spotify.title;
   $("not-found").hidden = Boolean(spotify.title);
   $("not-found").textContent = spotify.finding ? "Checking the Spotify app…" : spotify.status;
+  if (!before || before.spotify.cover !== spotify.cover) $("found-cover").replaceChildren(art(spotify.cover));
   $("found-heading").textContent = spotify.heading;
   $("found-title").textContent = spotify.title;
   $("found-details").textContent = spotify.details;
-  $("found-status").textContent = spotify.ready && busy ? "You can download it when the current download is done." : spotify.status;
+  $("found-status").textContent = spotify.status;
   $("found-status").classList.toggle("danger", spotify.failed);
-  $("found-download").disabled = busy || !spotify.ready;
+  $("found-download").disabled = !spotify.ready;
+  $("found-download").textContent = busy ? "Add to queue" : "Download it";
   $("spotify-find").disabled = spotify.finding;
 
   $("list-message").textContent = playlists.message;
@@ -342,6 +559,7 @@ function show(name) {
   if (view.fix.open) invoke("fix_close");
   const opened = name !== screen;
   if (opened && screen === "spotify") invoke("spotify_leave");
+  if (opened) closeSearch();
   screen = name;
   openList = null;
   draw(view);
@@ -363,7 +581,7 @@ $("format").addEventListener("change", () => invoke("set_setting", { change: { k
 
 $("download-form").addEventListener("submit", (e) => {
   e.preventDefault();
-  if (!view.busy) invoke("download", { query: $("query").value });
+  submit();
 });
 $("add-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -374,22 +592,29 @@ $("add-form").addEventListener("submit", async (e) => {
 });
 $("link-form").addEventListener("submit", (e) => {
   e.preventDefault();
-  if ($("fix-link").value.trim()) invoke("fix_use", { url: $("fix-link").value });
+  if ($("fix-link").value.trim()) useAudio($("fix-link").value);
 });
-for (const [input, submit] of [["query", "download"], ["list-link", "add"], ["fix-link", "use-link"]]) {
+for (const [input, send] of [["query", "download"], ["list-link", "add"], ["fix-link", "use-link"]]) {
   $(input).addEventListener("input", () => {
-    $(submit).disabled = !$(input).value.trim() || (submit === "download" && view.busy);
+    $(send).disabled = !$(input).value.trim();
     if (input === "fix-link") $("link-error").textContent = "";
   });
 }
 
 for (const [id, command] of [
-  ["cancel", "cancel"], ["retry-failed", "retry_failed"], ["fix-back", "fix_close"], ["dismiss", "dismiss"],
+  ["queue-clear", "queue_clear"], ["queue-start", "queue_start"], ["retry-failed", "retry_failed"], ["fix-back", "fix_close"], ["dismiss", "dismiss"],
   ["open-folder", "open_folder"], ["choose-folder", "choose_folder"], ["check-all", "lists_check"],
   ["spotify-find", "spotify_find"],
 ]) {
   $(id).addEventListener("click", () => invoke(command));
 }
+// The button goes away with the list, so the keyboard moves on.
+$("songs-clear").addEventListener("click", async () => {
+  await invoke("songs_clear");
+  $("query").focus();
+});
+// Names the job it was pressed for, so a late one cannot stop the next.
+$("cancel").addEventListener("click", () => invoke("cancel", { job: view.job }));
 $("update").addEventListener("click", () => invoke(view.updateReady ? "install_update" : "update"));
 $("found-download").addEventListener("click", async () => {
   if (await invoke("spotify_download")) show("downloads");
@@ -421,6 +646,10 @@ dark.addEventListener("change", applyTheme);
 async function start() {
   // Listen first, so nothing is missed while the snapshot is on its way.
   await listen("view", (e) => draw(e.payload));
+  await listen("queue", (e) => {
+    queue = e.payload;
+    drawQueue();
+  });
   await listen("songs-cleared", () => {
     songs = [];
     tiles.length = 0;
@@ -430,6 +659,7 @@ async function start() {
   await listen("song", (e) => {
     songs[e.payload.index] = e.payload.row;
     drawSong(e.payload.index);
+    reveal(e.payload.index);
   });
   await listen("song-removed", (e) => {
     songs.splice(e.payload, 1);
@@ -438,7 +668,10 @@ async function start() {
   });
   const now = await invoke("snapshot");
   songs = now.songs;
+  songs.forEach((_, i) => drawSong(i));
+  queue = now.queue;
   draw(now.view);
+  drawQueue();
   await invoke("ready");
   $("query").focus();
 }

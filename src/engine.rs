@@ -5,11 +5,11 @@ use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::job::{parse_line, Batch, Event, Job, Outcome, State};
+use crate::job::{parse_line, Batch, Event, Job, Outcome, State, OFFLINE};
 use crate::system::ProcessTree;
 use crate::view::Ui;
 
@@ -65,18 +65,72 @@ impl Control {
     }
 }
 
+/// Asks the engine a short question, handing over what follows each "@@". True
+/// if it was stopped for taking longer than `limit`.
+pub fn ask(
+    command: &mut Command,
+    control: &Mutex<Control>,
+    limit: Duration,
+    mut answer: impl FnMut(&str),
+) -> std::io::Result<bool> {
+    command
+        .env("PYTHONUTF8", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let mut child = {
+        let mut control = control.lock().unwrap();
+        if control.cancelled() {
+            return Ok(false);
+        }
+        control.spawn(command)?
+    };
+    let (done, waiting) = mpsc::channel::<()>();
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let late = thread::scope(|scope| {
+        let watchdog = scope.spawn(move || {
+            let late = waiting.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout);
+            if late {
+                control.lock().unwrap().cancel();
+            }
+            late
+        });
+        for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+            if let Some(json) = String::from_utf8_lossy(&line).trim_end().strip_prefix("@@") {
+                answer(json);
+            }
+        }
+        drop(done);
+        watchdog.join().unwrap_or(false)
+    });
+    let _ = child.wait();
+    control.lock().unwrap().ended();
+    Ok(late)
+}
+
+/// What the app needs to know once a job is over.
+pub struct Ended {
+    /// There was no internet to look anything up with.
+    pub offline: bool,
+    /// Why the whole job failed.
+    pub why: Option<String>,
+    /// Songs from a playlist sync can still be retried.
+    pub sync_waiting: bool,
+    /// The job was about songs from a playlist sync.
+    pub synced: bool,
+}
+
 pub struct Run {
     pub ui: Ui,
-    /// Told when the job is over, with whether anything can be retried.
-    pub ended: Box<dyn FnOnce(bool) + Send>,
+    /// Told when the job is over. The window stays busy until it says otherwise.
+    pub ended: Box<dyn FnOnce(Ended) + Send>,
     pub job: Arc<Mutex<Job>>,
     pub control: Arc<Mutex<Control>>,
     /// The engine is started once per batch, one after the other.
     pub batches: Vec<Batch>,
     pub folder: PathBuf,
     pub staging: PathBuf,
-    /// Format and settings, as engine arguments.
-    pub options: Vec<String>,
     pub engine: PathBuf,
 }
 
@@ -130,25 +184,34 @@ impl Run {
         ended(self.finish(outcome));
     }
 
-    fn finish(&self, outcome: Outcome) -> bool {
+    fn finish(&self, outcome: Outcome) -> Ended {
         // Before the window allows another job to use the same staging folder.
         remove_staging(&self.staging);
         let changed = self.job.lock().unwrap().finish(&outcome);
 
         let job = self.job.lock().unwrap();
         self.show(&job, &changed);
-        let counts = job.counts();
+        // What is said at the end is about the whole list, as earlier songs stay in it.
+        let (found, counts) = (job.counts().total > 0, job.all_counts());
         let retryable = !job.retryable_ids().is_empty();
+        let sync_waiting = job.songs.iter().any(|s| s.add_only && s.state.retryable());
+        let synced = job.synced() || self.batches.iter().any(|b| b.add_only);
         drop(job);
+        let offline = matches!(outcome, Outcome::Offline);
+        let why = match &outcome {
+            Outcome::Failed(why) => Some(why.clone()),
+            _ => None,
+        };
         let (status, detail) = match outcome {
-            Outcome::Completed if counts.total == 0 => ("No songs found".to_string(), None),
+            Outcome::Completed if !found => ("No songs found".to_string(), None),
             Outcome::Completed if counts.failed == 0 => {
                 (format!("Done: {}", counts.summary()), None)
             }
             Outcome::Completed => (format!("Finished: {}", counts.summary()), None),
-            Outcome::Cancelled if counts.total == 0 => ("Cancelled".into(), None),
+            Outcome::Cancelled if !found => ("Cancelled".into(), None),
             Outcome::Cancelled => (format!("Cancelled: {}", counts.summary()), None),
             Outcome::Failed(why) => ("Download failed".into(), Some(why)),
+            Outcome::Offline => ("Download failed".into(), Some(OFFLINE.into())),
         };
         self.ui.update(|view| {
             view.status = status;
@@ -157,9 +220,8 @@ impl Run {
             }
             view.has_retryable = retryable;
             view.cancelling = false;
-            view.busy = false;
         });
-        retryable
+        Ended { offline, why, sync_waiting, synced }
     }
 
     fn run_batch(&self, batch: &Batch) -> Outcome {
@@ -170,7 +232,6 @@ impl Run {
             .args(&batch.extra)
             .arg(format!("--out={}", self.folder.display()))
             .arg(format!("--staging={}", self.staging.display()))
-            .args(&self.options)
             .env("PYTHONUTF8", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -218,7 +279,7 @@ impl Run {
                     let mut job = self.job.lock().unwrap();
                     let gone = job.remove_resolved(&batch.queries, &songs);
                     self.ui.remove_songs(&gone);
-                    let changed = job.add_songs(songs);
+                    let changed = job.add_songs(songs, batch);
                     self.show(&job, &changed);
                 }
                 Event::Cover { id, path } => {
@@ -243,6 +304,7 @@ impl Run {
                 }
                 Event::Done {} => outcome = Some(Outcome::Completed),
                 Event::Error { text } => outcome = Some(Outcome::Failed(text)),
+                Event::Offline {} => outcome = Some(Outcome::Offline),
             }
         }
 

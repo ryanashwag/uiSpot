@@ -62,6 +62,8 @@ pub struct Spotify {
     /// Empty if there is no song.
     pub title: String,
     pub details: String,
+    /// The picture file, once the engine has saved it.
+    pub cover: Option<String>,
     /// Progress, the question, or why there is nothing to download.
     pub status: String,
     pub finding: bool,
@@ -80,6 +82,41 @@ pub struct Card {
     pub cover: Option<String>,
     /// Changes when the picture file is replaced.
     pub version: u64,
+}
+
+/// A song found by name.
+#[derive(Serialize, Clone, Default)]
+pub struct Hit {
+    pub url: String,
+    pub title: String,
+    pub artists: String,
+    pub album: String,
+    pub length: String,
+    pub cover: Option<String>,
+}
+
+/// The list of songs under the box.
+#[derive(Serialize, Clone, Default)]
+pub struct Search {
+    pub open: bool,
+    /// Why there is no list, or that one is coming.
+    pub status: String,
+    pub results: Vec<Hit>,
+}
+
+#[derive(Serialize, Clone, PartialEq)]
+pub struct QueueRow {
+    pub id: u64,
+    pub name: String,
+    pub detail: String,
+    pub cover: Option<String>,
+}
+
+/// What is waiting to be downloaded.
+#[derive(Serialize, Clone, Default, PartialEq)]
+pub struct QueueView {
+    pub items: Vec<QueueRow>,
+    pub paused: bool,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -106,6 +143,8 @@ pub struct View {
     pub detail: String,
     pub progress: f32,
     pub busy: bool,
+    /// The number of the running job, which Cancel names.
+    pub job: u64,
     pub cancelling: bool,
     pub has_retryable: bool,
     pub settings_error: String,
@@ -115,6 +154,7 @@ pub struct View {
     pub update_ready: bool,
     pub update_status: String,
     pub fix: Fix,
+    pub search: Search,
     pub spotify: Spotify,
     pub playlists: Playlists,
 }
@@ -123,12 +163,14 @@ pub struct View {
 struct Screen {
     view: View,
     songs: Vec<SongRow>,
+    queue: QueueView,
 }
 
 #[derive(Serialize, Clone)]
 pub struct Snapshot {
     view: View,
     songs: Vec<SongRow>,
+    queue: QueueView,
 }
 
 #[derive(Serialize, Clone)]
@@ -143,6 +185,8 @@ enum Event {
     Song(RowChange),
     SongRemoved(usize),
     SongsCleared,
+    /// Sent apart from the view, which goes out with every bit of progress.
+    Queue(QueueView),
 }
 
 /// A handle on the window, usable from any thread. Events are queued while the
@@ -165,10 +209,12 @@ impl Ui {
                     Event::Song(change) => app.emit("song", change),
                     Event::SongRemoved(index) => app.emit("song-removed", index),
                     Event::SongsCleared => app.emit("songs-cleared", ()),
+                    Event::Queue(queue) => app.emit("queue", queue),
                 };
             }
         });
-        Ui { events, screen: Arc::new(Mutex::new(Screen { view, songs: Vec::new() })) }
+        let screen = Screen { view, ..Default::default() };
+        Ui { events, screen: Arc::new(Mutex::new(screen)) }
     }
 
     pub fn read<T>(&self, f: impl FnOnce(&View) -> T) -> T {
@@ -184,7 +230,17 @@ impl Ui {
 
     pub fn snapshot(&self) -> Snapshot {
         let screen = self.screen.lock().unwrap();
-        Snapshot { view: screen.view.clone(), songs: screen.songs.clone() }
+        let (view, songs, queue) =
+            (screen.view.clone(), screen.songs.clone(), screen.queue.clone());
+        Snapshot { view, songs, queue }
+    }
+
+    pub fn set_queue(&self, queue: QueueView) {
+        let mut screen = self.screen.lock().unwrap();
+        if screen.queue != queue {
+            screen.queue = queue.clone();
+            let _ = self.events.send(Event::Queue(queue));
+        }
     }
 
     pub fn clear_songs(&self) {

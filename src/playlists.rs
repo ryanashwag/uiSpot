@@ -13,9 +13,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{Control, CREATE_NO_WINDOW};
-use crate::job::{self, Job};
+use crate::job;
 use crate::view::{Card, Ui};
-use crate::{data_dir, engine_exe, file_type, App};
+use crate::{data_dir, engine_exe, file_type, files, links, App};
 
 /// A lookup that has not answered by now is stopped.
 const CHECK_LIMIT: Duration = Duration::from_secs(300);
@@ -39,6 +39,9 @@ struct Playlist {
 #[serde(default)]
 struct Library {
     playlists: Vec<Playlist>,
+    /// The file could not be read or set aside, so it is not written over.
+    #[serde(skip)]
+    locked: bool,
 }
 
 #[derive(Deserialize)]
@@ -129,7 +132,7 @@ impl Checker {
     /// True if the link was accepted.
     pub fn add(&self, ui: &Ui, link: &str) -> bool {
         let say = |text: &str| ui.update(|view| view.playlists.message = text.into());
-        let Some(url) = clean_link(link) else {
+        let Some(url) = links::list_link(link) else {
             say("That is not a Spotify playlist or album link.");
             return false;
         };
@@ -206,7 +209,9 @@ impl Checker {
     /// Runs the normal download job for these lists. True if it started.
     pub fn sync(&self, ui: &Ui, app: &App, mut urls: Vec<String>) -> bool {
         // A short link is only known to be a list once a check has resolved it.
-        urls.retain(|url| !url.starts_with("https://spotify.link/"));
+        // And only saved lists are synced, whatever the page asks for.
+        let saved = self.all_urls();
+        urls.retain(|url| saved.contains(url) && !url.starts_with("https://spotify.link/"));
         if ui.read(|view| view.busy) {
             return false;
         }
@@ -217,28 +222,31 @@ impl Checker {
             });
             return false;
         }
-        self.0.lock().unwrap().synced = urls.clone();
-        let mut fresh = Job::default();
-        fresh.add_only = true;
-        *app.job.lock().unwrap() = fresh;
-        ui.clear_songs();
-        let batches = job::batches(urls, 30_000)
-            .into_iter()
-            .map(|queries| job::Batch { queries, extra: Vec::new() })
-            .collect();
-        app.start(ui, batches);
-        true
+        let format = ui.read(|view| view.format.clone());
+        app.run_now(ui, |job| {
+            // Songs of an earlier sync are still listed, and may yet be retried.
+            let synced = &mut self.0.lock().unwrap().synced;
+            synced.extend(urls.iter().filter(|url| !synced.contains(url)).cloned().collect::<Vec<_>>());
+            job.begin();
+            let batches = job::batches(urls, 30_000).into_iter();
+            Some(batches.map(|queries| job::Batch::new(queries, &format, true)).collect())
+        })
     }
 
-    /// Counts the synced lists again once their download is over.
-    pub fn job_ended(&self, ui: &Ui, has_retryable: bool) {
+    /// Counts the synced lists again once their download is over. `waiting`:
+    /// songs from that sync can still be retried. `touched`: this job was about them.
+    pub fn job_ended(&self, ui: &Ui, waiting: bool, touched: bool) {
+        // Some other download: nothing about these lists has changed.
+        if waiting && !touched {
+            return;
+        }
         let synced = {
             let mut state = self.0.lock().unwrap();
             let State { synced, library, .. } = &mut *state;
             // A list may have been removed while it was being synced.
             synced.retain(|url| library.playlists.iter().any(|p| p.url == *url));
             // Kept while songs can still be retried, to recount after that too.
-            if has_retryable {
+            if waiting {
                 synced.clone()
             } else {
                 std::mem::take(synced)
@@ -250,62 +258,21 @@ impl Checker {
     }
 }
 
-/// The link without tracking and language parts, or None if it is not a list.
-fn clean_link(text: &str) -> Option<String> {
-    let text = text.trim();
-    let text = text.split(['?', '#']).next()?.trim_end_matches('/');
-    let rest = text.strip_prefix("https://").or_else(|| text.strip_prefix("http://")).unwrap_or(text);
-    let (host, path) = rest.split_once('/')?;
-    // Short links are resolved by the engine.
-    if host == "spotify.link" && !path.is_empty() {
-        return Some(format!("https://spotify.link/{path}"));
-    }
-    if host != "open.spotify.com" {
-        return None;
-    }
-    let mut parts: Vec<&str> = path.split('/').collect();
-    if parts[0].starts_with("intl-") {
-        parts.remove(0);
-    }
-    match parts[..] {
-        [kind @ ("playlist" | "album"), id]
-            if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) =>
-        {
-            Some(format!("https://open.spotify.com/{kind}/{id}"))
-        }
-        _ => None,
-    }
-}
-
-/// A missing file is an empty list; a damaged one is set aside, not overwritten.
 fn load(file: &Path) -> Library {
-    let Ok(text) = std::fs::read_to_string(file) else { return Library::default() };
-    match serde_json::from_str::<Library>(text.trim_start_matches('\u{feff}')) {
-        Ok(mut library) => {
-            library.playlists.retain(|p| !p.url.is_empty());
-            library
-        }
-        Err(e) => {
-            eprintln!("Damaged {}: {e}", file.display());
-            let _ = std::fs::rename(file, file.with_extension("damaged.json"));
-            Library::default()
-        }
-    }
-}
-
-fn store(file: &Path, library: &Library) -> std::io::Result<()> {
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    // Write aside and rename, so a crash leaves no half list.
-    let part = file.with_extension("json.part");
-    std::fs::write(&part, serde_json::to_string_pretty(library)?)?;
-    std::fs::rename(part, file)
+    let (mut library, safe): (Library, bool) = files::load(file);
+    library.locked = !safe;
+    library.playlists.retain(|p| !p.url.is_empty());
+    library
 }
 
 fn save(ui: &Ui, library: &Library) {
+    if library.locked {
+        let why = "Your playlists file could not be read, so changes are not saved.";
+        ui.update(|view| view.playlists.message = why.into());
+        return;
+    }
     let Some(dir) = data_dir() else { return };
-    if let Err(e) = store(&dir.join("playlists.json"), library) {
+    if let Err(e) = files::store(&dir.join("playlists.json"), library) {
         ui.update(|view| view.playlists.message = format!("Could not save your playlists: {e}"));
     }
 }
@@ -458,7 +425,7 @@ fn apply(library: &mut Library, url: &str, found: &Found, key: &str) {
     // Removed while it was being checked.
     let Some(i) = library.playlists.iter().position(|p| p.url == url) else { return };
     // A short link turns into the full one, which may be listed already.
-    let full = clean_link(&found.url).unwrap_or_else(|| url.to_string());
+    let full = links::list_link(&found.url).unwrap_or_else(|| url.to_string());
     if full != url && library.playlists.iter().any(|p| p.url == full) {
         library.playlists.remove(i);
         return;
@@ -522,18 +489,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_only_lists() {
-        let full = Some("https://open.spotify.com/playlist/37i9".to_string());
-        assert_eq!(clean_link(" https://open.spotify.com/playlist/37i9?si=abc "), full);
-        assert_eq!(clean_link("open.spotify.com/intl-de/playlist/37i9/"), full);
-        assert!(clean_link("https://open.spotify.com/album/0B0M").is_some());
-        assert!(clean_link("https://spotify.link/AbC").is_some());
-        assert_eq!(clean_link("https://open.spotify.com/track/0JOk"), None);
-        assert_eq!(clean_link("https://evil.example/playlist/37i9"), None);
-        assert_eq!(clean_link("Kevin MacLeod"), None);
-    }
-
-    #[test]
     fn only_own_covers_are_deleted() {
         let dir = Path::new(r"C:\data\playlist-covers");
         assert!(is_own_cover(&dir.join("1.jpg"), dir));
@@ -553,9 +508,10 @@ mod tests {
 
         let library = Library {
             playlists: vec![Playlist { url: "u".into(), total: Some(3), ..Default::default() }],
+            ..Default::default()
         };
-        store(&file, &library).unwrap();
-        store(&file, &library).unwrap();
+        files::store(&file, &library).unwrap();
+        files::store(&file, &library).unwrap();
         assert_eq!(load(&file).playlists[0].total, Some(3));
 
         std::fs::write(&file, "{not json").unwrap();
@@ -573,6 +529,7 @@ mod tests {
         let url = "https://open.spotify.com/album/x";
         let mut library = Library {
             playlists: vec![Playlist { url: url.into(), ..Default::default() }],
+            ..Default::default()
         };
         apply(&mut library, url, &found, "k");
         let playlist = &library.playlists[0];

@@ -7,6 +7,8 @@ so "have" means exactly "a download would skip this song".
 import sys
 from pathlib import Path
 
+from shortlinks import BAD
+
 
 def list_playlist(engine, url: str, out_dir: str, fmt: str, preset: str) -> int:
     """`engine` is the running engine.py module."""
@@ -31,9 +33,11 @@ def list_playlist(engine, url: str, out_dir: str, fmt: str, preset: str) -> int:
     remember(Playlist)
     remember(Album)
 
-    songs, _ = engine.look_up([url])
+    songs, failures = engine.look_up([url])
     if not found or not songs:
-        engine.emit(type="error", text="Could not read this playlist. Is it public?")
+        why = failures[0][1] if failures else ""
+        clear = why in (engine.OFFLINE, BAD)
+        engine.emit(type="error", text=why if clear else "Could not read this playlist. Is it public?")
         return 1
 
     out = Path(out_dir).resolve()

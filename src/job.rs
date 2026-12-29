@@ -25,6 +25,8 @@ pub enum Event {
         path: Option<PathBuf>,
     },
     Done {},
+    /// Nothing could be looked up for want of a connection.
+    Offline {},
     Error { text: String },
 }
 
@@ -71,6 +73,10 @@ pub struct Song {
     pub saved_in: PathBuf,
     /// The audio link the user picked, so a retry uses it again.
     pub source: Option<String>,
+    /// The format this song was asked for in, so a retry uses it again.
+    pub format: String,
+    /// From a playlist sync: never replace files, on the first run or a retry.
+    pub add_only: bool,
 }
 
 impl Song {
@@ -102,6 +108,14 @@ pub struct Batch {
     pub queries: Vec<String>,
     /// Arguments for this run only.
     pub extra: Vec<String>,
+    pub format: String,
+    pub add_only: bool,
+}
+
+impl Batch {
+    pub fn new(queries: Vec<String>, format: &str, add_only: bool) -> Self {
+        Batch { queries, extra: Vec::new(), format: format.into(), add_only }
+    }
 }
 
 /// How the engine run ended.
@@ -109,6 +123,8 @@ pub enum Outcome {
     Completed,
     Cancelled,
     Failed(String),
+    /// Nothing could even be looked up: there is no internet.
+    Offline,
 }
 
 #[derive(Default, PartialEq, Debug)]
@@ -126,8 +142,9 @@ impl Counts {
     }
 
     pub fn summary(&self) -> String {
-        let mut parts = vec![format!("{} saved", self.saved)];
+        let mut parts = Vec::new();
         for (n, what) in [
+            (self.saved, "saved"),
             (self.skipped, "already downloaded"),
             (self.failed, "failed"),
             (self.cancelled, "cancelled"),
@@ -136,6 +153,9 @@ impl Counts {
                 parts.push(format!("{n} {what}"));
             }
         }
+        if parts.is_empty() {
+            return "0 saved".into();
+        }
         parts.join(", ")
     }
 }
@@ -143,13 +163,13 @@ impl Counts {
 #[derive(Default)]
 pub struct Job {
     pub songs: Vec<Song>,
-    /// A playlist sync: never replace files, on the first run or any retry.
-    pub add_only: bool,
     /// The save folder of the current run.
     pub folder: PathBuf,
     index: HashMap<String, usize>,
     /// The songs the current run is responsible for.
     run: Vec<usize>,
+    /// The run is about songs that came from a playlist sync.
+    synced: bool,
 }
 
 impl Job {
@@ -157,10 +177,22 @@ impl Job {
         self.index.get(id).copied()
     }
 
+    /// Starts on something new: the songs listed stay, the counting begins again.
+    pub fn begin(&mut self) {
+        self.run.clear();
+        self.synced = false;
+    }
+
+    /// True if this run listed songs that came from a playlist sync, even if
+    /// they were now asked for in another way.
+    pub fn synced(&self) -> bool {
+        self.synced
+    }
+
     /// Resets the failed or cancelled songs among `ids` for another run and
     /// returns (row, id) of each.
     pub fn start_retry(&mut self, ids: &[String]) -> Vec<(usize, String)> {
-        self.run.clear();
+        self.begin();
         let mut picked = Vec::new();
         for id in ids {
             let Some(i) = self.position(id) else { continue };
@@ -169,6 +201,7 @@ impl Job {
                 continue;
             }
             song.state = State::Waiting;
+            self.synced |= song.add_only;
             self.run.push(i);
             picked.push((i, id.clone()));
         }
@@ -176,26 +209,37 @@ impl Job {
     }
 
     /// Resets one finished song to be downloaded again from `link`.
-    pub fn start_fix(&mut self, id: &str, link: String) -> Option<usize> {
+    pub fn start_fix(&mut self, id: &str, link: String, format: &str) -> Option<usize> {
         let i = self.position(id)?;
         let song = &mut self.songs[i];
         if !song.fixable() {
             return None;
         }
         song.source = Some(link);
+        song.format = format.into();
         song.state = State::Waiting;
+        self.synced = song.add_only;
         self.run = vec![i];
         Some(i)
     }
 
     /// The engine runs for these rows: songs with a picked link go one at a
-    /// time, the rest together. `folder` is the save folder they will run with.
+    /// time, the rest together with those asked for the same way. Links that
+    /// could not be looked up go last: they may list a song again that is also
+    /// waiting here in another format. `folder` is the save folder they will run
+    /// with.
     pub fn plan(&self, rows: &[usize], folder: &Path) -> Vec<Batch> {
-        let mut plain = Vec::new();
+        let mut plain: Vec<(&str, bool, Vec<String>)> = Vec::new();
+        let mut lookups = plain.clone();
         let mut fixes = Vec::new();
         for song in rows.iter().map(|&i| &self.songs[i]) {
             let Some(link) = &song.source else {
-                plain.push(song.id.clone());
+                let (format, add_only) = (song.format.as_str(), song.add_only);
+                let groups = if song.artists.is_empty() { &mut lookups } else { &mut plain };
+                match groups.iter_mut().find(|g| (g.0, g.1) == (format, add_only)) {
+                    Some(group) => group.2.push(song.id.clone()),
+                    None => groups.push((format, add_only, vec![song.id.clone()])),
+                }
                 continue;
             };
             let mut extra = vec!["--fix".to_string()];
@@ -203,13 +247,19 @@ impl Job {
             if let Some(file) = song.file.as_ref().filter(|_| song.saved_in == folder) {
                 extra.push(format!("--replace={}", file.display()));
             }
-            fixes.push(Batch { queries: vec![format!("{link}|{}", song.id)], extra });
+            let queries = vec![format!("{link}|{}", song.id)];
+            fixes.push(Batch { extra, ..Batch::new(queries, &song.format, song.add_only) });
         }
-        let mut out: Vec<Batch> = batches(plain, 30_000)
-            .into_iter()
-            .map(|queries| Batch { queries, extra: Vec::new() })
-            .collect();
+        let split = |groups: Vec<(&str, bool, Vec<String>)>| -> Vec<Batch> {
+            let split = |(format, add_only, ids)| {
+                let queries = batches(ids, 30_000).into_iter();
+                queries.map(move |queries| Batch::new(queries, format, add_only))
+            };
+            groups.into_iter().flat_map(split).collect()
+        };
+        let mut out = split(plain);
         out.append(&mut fixes);
+        out.append(&mut split(lookups));
         out
     }
 
@@ -246,18 +296,29 @@ impl Job {
         gone
     }
 
-    /// Adds the engine's song list, updating rows already shown. Returns the rows touched.
-    pub fn add_songs(&mut self, infos: Vec<SongInfo>) -> Vec<usize> {
+    /// Adds the engine's song list for `batch`, updating rows already shown.
+    /// Returns the rows touched.
+    pub fn add_songs(&mut self, infos: Vec<SongInfo>, batch: &Batch) -> Vec<usize> {
         let mut rows = Vec::with_capacity(infos.len());
         for info in infos {
             let i = match self.position(&info.id) {
                 Some(i) => {
-                    // A retried playlist can list songs that are shown already.
-                    if !self.run.contains(&i) {
+                    // Listed before, by a retried playlist or an earlier
+                    // download: the engine reports on it again.
+                    let song = &mut self.songs[i];
+                    self.synced |= song.add_only;
+                    let joins = !self.run.contains(&i);
+                    if joins {
                         self.run.push(i);
-                        if self.songs[i].state.retryable() {
-                            self.songs[i].state = State::Waiting;
-                        }
+                        song.source = None;
+                    }
+                    // Asked for anew, or in another format: the file saved
+                    // before is not this request's. A retry would otherwise
+                    // replace, and so delete, that file.
+                    if joins || song.format != batch.format {
+                        song.state = State::Waiting;
+                        song.file = None;
+                        song.saved_in = PathBuf::new();
                     }
                     i
                 }
@@ -273,11 +334,15 @@ impl Job {
                         file: None,
                         saved_in: PathBuf::new(),
                         source: None,
+                        format: String::new(),
+                        add_only: false,
                     });
                     i
                 }
             };
             let song = &mut self.songs[i];
+            song.format = batch.format.clone();
+            song.add_only = batch.add_only;
             // A failed lookup only knows the link; keep the names already shown.
             if song.title.is_empty() || info.title != info.id {
                 song.title = info.title;
@@ -334,24 +399,21 @@ impl Job {
                 Outcome::Completed => State::Failed("The engine reported no result".into()),
                 Outcome::Cancelled => State::Cancelled,
                 Outcome::Failed(why) => State::Failed(why.clone()),
+                Outcome::Offline => State::Failed(OFFLINE.into()),
             };
             rows.push(i);
         }
         rows
     }
 
+    /// The songs of the current run.
     pub fn counts(&self) -> Counts {
-        let mut c = Counts { total: self.run.len(), ..Default::default() };
-        for &i in &self.run {
-            match self.songs[i].state {
-                State::Saved => c.saved += 1,
-                State::Skipped => c.skipped += 1,
-                State::Failed(_) => c.failed += 1,
-                State::Cancelled => c.cancelled += 1,
-                State::Waiting | State::Active { .. } => {}
-            }
-        }
-        c
+        count(self.run.iter().map(|&i| &self.songs[i]))
+    }
+
+    /// Every song on the screen.
+    pub fn all_counts(&self) -> Counts {
+        count(self.songs.iter())
     }
 
     /// 0..=1 across the current run.
@@ -371,6 +433,23 @@ impl Job {
         sum as f32 / (self.run.len() as f32 * 100.0)
     }
 }
+
+fn count<'a>(songs: impl Iterator<Item = &'a Song>) -> Counts {
+    let mut c = Counts::default();
+    for song in songs {
+        c.total += 1;
+        match song.state {
+            State::Saved => c.saved += 1,
+            State::Skipped => c.skipped += 1,
+            State::Failed(_) => c.failed += 1,
+            State::Cancelled => c.cancelled += 1,
+            State::Waiting | State::Active { .. } => {}
+        }
+    }
+    c
+}
+
+pub const OFFLINE: &str = "Could not reach Spotify. Check your internet connection.";
 
 /// Splits retry queries so no engine command line exceeds Windows' 32k limit.
 pub fn batches(queries: Vec<String>, max_chars: usize) -> Vec<Vec<String>> {
@@ -401,9 +480,13 @@ mod tests {
         }
     }
 
+    fn batch() -> Batch {
+        Batch::new(Vec::new(), "mp3", false)
+    }
+
     fn job() -> Job {
         let mut job = Job::default();
-        job.add_songs(vec![info("a"), info("b"), info("c")]);
+        job.add_songs(vec![info("a"), info("b"), info("c")], &batch());
         job
     }
 
@@ -443,7 +526,7 @@ mod tests {
         job.finish(&Outcome::Cancelled);
 
         job.start_retry(&["b".into()]);
-        job.add_songs(vec![info("b")]);
+        job.add_songs(vec![info("b")], &batch());
         assert_eq!(job.songs.len(), 3);
         assert_eq!(job.counts().total, 1);
     }
@@ -476,18 +559,18 @@ mod tests {
     fn fix_reruns_one_song_with_its_link_and_file() {
         let id = "https://open.spotify.com/track/abc";
         let mut job = Job::default();
-        job.add_songs(vec![info(id), info("b")]);
+        job.add_songs(vec![info(id), info("b")], &batch());
         job.folder = "C:/m".into();
         let folder = Path::new("C:/m");
-        assert_eq!(job.start_fix(id, "L".into()), None, "still waiting");
+        assert_eq!(job.start_fix(id, "L".into(), "mp3"), None, "still waiting");
         job.result(id, true, false, String::new(), Some("C:/m/a.mp3".into()));
         job.result("b", false, false, "no".into(), None);
 
-        assert_eq!(job.start_fix(id, "L".into()), Some(0));
+        assert_eq!(job.start_fix(id, "L".into(), "mp3"), Some(0));
         assert_eq!(job.counts().total, 1);
         let fix = Batch {
-            queries: vec![format!("L|{id}")],
             extra: vec!["--fix".into(), "--replace=C:/m/a.mp3".into()],
+            ..Batch::new(vec![format!("L|{id}")], "mp3", false)
         };
         assert_eq!(job.plan(&[0], folder), [fix]);
         // After changing the save folder, the old file is not the one to replace.
@@ -498,15 +581,86 @@ mod tests {
         assert!(job.songs[0].file.is_some());
         job.start_retry(&[id.into(), "b".into()]);
         let plan = job.plan(&[0, 1], folder);
-        assert_eq!(plan[0], Batch { queries: vec!["b".into()], extra: Vec::new() });
+        assert_eq!(plan[0], Batch::new(vec!["b".into()], "mp3", false));
         assert_eq!(plan[1].queries, [format!("L|{id}")]);
     }
 
     #[test]
-    fn a_lookup_that_works_on_retry_replaces_its_row() {
-        let failed = |id: &str| SongInfo { id: id.into(), title: id.into(), artists: String::new() };
+    fn a_later_download_keeps_the_list_and_counts_only_itself() {
+        let mut job = job();
+        job.result("a", true, false, String::new(), Some("C:/m/a.mp3".into()));
+        job.result("b", false, false, "no".into(), None);
+        job.result("c", true, false, String::new(), None);
+
+        // The next in the queue lists a song that is saved already, and a new one.
+        job.begin();
+        let sync = Batch::new(Vec::new(), "flac", true);
+        assert_eq!(job.add_songs(vec![info("a"), info("d")], &sync), [0, 3]);
+        assert_eq!(job.songs.len(), 4);
+        assert_eq!(job.songs[0].state, State::Waiting);
+        // Asked for anew, so the old file is not this request's.
+        assert!(job.songs[0].file.is_none());
+        assert_eq!((job.counts().total, job.counts().finished()), (2, 0));
+        job.result("a", true, true, String::new(), None);
+        assert_eq!(job.finish(&Outcome::Cancelled), [3]);
+        assert_eq!(job.retryable_ids(), ["b", "d"]);
+        // The last line is about everything on the screen.
+        assert_eq!(
+            job.all_counts().summary(),
+            "1 saved, 1 already downloaded, 1 failed, 1 cancelled"
+        );
+
+        // Each song is retried in its own format, and stays add-only if it was.
+        job.start_retry(&job.retryable_ids());
+        let plan = job.plan(&[1, 3], Path::new("C:/m"));
+        assert_eq!(
+            plan,
+            [
+                Batch::new(vec!["b".into()], "mp3", false),
+                Batch::new(vec!["d".into()], "flac", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_item_takes_nothing_over_from_an_earlier_fix() {
+        let id = "https://open.spotify.com/track/abc";
         let mut job = Job::default();
-        job.add_songs(vec![info("a"), failed("list"), info("b")]);
+        job.begin();
+        job.add_songs(vec![info(id)], &batch());
+        job.result(id, true, false, String::new(), Some("C:/m/a.mp3".into()));
+        job.start_fix(id, "L".into(), "mp3");
+        job.result(id, true, false, String::new(), Some("C:/m/a.mp3".into()));
+
+        // Queued again as flac, and that fails.
+        job.begin();
+        job.add_songs(vec![info(id)], &Batch::new(Vec::new(), "flac", false));
+        job.result(id, false, false, "no".into(), None);
+        assert!(job.songs[0].source.is_none() && job.songs[0].file.is_none());
+
+        // The retry is a plain download: the mp3 is not replaced.
+        job.start_retry(&[id.into()]);
+        assert_eq!(job.plan(&[0], Path::new("C:/m")), [Batch::new(vec![id.into()], "flac", false)]);
+
+        // Within one item a retry keeps the picked audio.
+        job.result(id, true, false, String::new(), Some("C:/m/a.flac".into()));
+        job.start_fix(id, "M".into(), "flac");
+        job.result(id, false, false, "no".into(), None);
+        job.start_retry(&[id.into()]);
+        job.add_songs(vec![info(id)], &Batch::new(Vec::new(), "flac", false));
+        assert_eq!(job.songs[0].source.as_deref(), Some("M"));
+        assert!(job.songs[0].file.is_some());
+    }
+
+    #[test]
+    fn a_lookup_that_works_on_retry_replaces_its_row() {
+        let failed = |id: &str| SongInfo {
+            id: id.into(),
+            title: id.into(),
+            artists: String::new(),
+        };
+        let mut job = Job::default();
+        job.add_songs(vec![info("a"), failed("list"), info("b")], &batch());
         job.result("a", true, false, String::new(), None);
         job.result("list", false, false, "no".into(), None);
         job.result("b", false, false, "no".into(), None);
@@ -520,7 +674,7 @@ mod tests {
         job.start_retry(&["list".into()]);
         let listed = vec![info("b"), info("c")];
         assert_eq!(job.remove_resolved(&["list".into()], &listed), [1]);
-        assert_eq!(job.add_songs(listed), [1, 2]);
+        assert_eq!(job.add_songs(listed, &batch()), [1, 2]);
         assert_eq!(job.position("c"), Some(2));
         assert_eq!(job.songs[1].state, State::Waiting);
         assert_eq!(job.counts().total, 2);
@@ -528,10 +682,51 @@ mod tests {
     }
 
     #[test]
+    fn a_retried_playlist_does_not_take_over_other_requests() {
+        let id = "https://open.spotify.com/track/abc";
+        let failed = || SongInfo { id: "list".into(), title: "list".into(), artists: String::new() };
+        let sync = Batch::new(Vec::new(), "mp3", true);
+        let mut job = Job::default();
+        job.add_songs(vec![info(id)], &batch());
+        job.result(id, true, false, String::new(), Some("C:/m/a.mp3".into()));
+        job.start_fix(id, "L".into(), "mp3");
+        assert!(!job.synced());
+        job.result(id, true, false, String::new(), Some("C:/m/a.mp3".into()));
+
+        // A sync fails, then works on a retry and lists the fixed song.
+        job.begin();
+        job.add_songs(vec![failed()], &sync);
+        job.result("list", false, false, "no".into(), None);
+        job.start_retry(&["list".into()]);
+        assert!(job.synced());
+        job.remove_resolved(&["list".into()], &[info(id)]);
+        job.add_songs(vec![info(id)], &sync);
+        job.finish(&Outcome::Cancelled);
+        // Its next retry is a plain one: the fixed file is left alone.
+        job.start_retry(&[id.into()]);
+        assert_eq!(job.plan(&[0], Path::new("C:/m")), [Batch::new(vec![id.into()], "mp3", true)]);
+
+        // Asked for as flac by itself and as mp3 by a list: one after the other,
+        // and stopping in between leaves the list to be retried.
+        let mut job = Job::default();
+        job.add_songs(vec![failed()], &batch());
+        job.add_songs(vec![info(id)], &Batch::new(Vec::new(), "flac", false));
+        job.finish(&Outcome::Cancelled);
+        job.start_retry(&job.retryable_ids());
+        let plan = job.plan(&[0, 1], Path::new("C:/m"));
+        assert_eq!((plan[0].format.as_str(), plan[1].format.as_str()), ("flac", "mp3"));
+        job.add_songs(vec![info(id)], &plan[0]);
+        job.result(id, true, false, String::new(), Some("C:/m/a.flac".into()));
+        job.remove_resolved(&plan[1].queries, &[info(id)]);
+        job.add_songs(vec![info(id)], &plan[1]);
+        assert_eq!((&job.songs[0].state, &job.songs[0].file), (&State::Waiting, &None));
+    }
+
+    #[test]
     fn a_link_is_not_shown_as_a_title() {
         let mut job = Job::default();
         let id = "https://open.spotify.com/track/abc";
-        job.add_songs(vec![SongInfo { id: id.into(), title: id.into(), artists: String::new() }]);
+        job.add_songs(vec![SongInfo { id: id.into(), title: id.into(), artists: String::new() }], &batch());
         assert_eq!(job.songs[0].label(), "Unknown track (abc)");
         job.songs[0].title = "Sneaky".into();
         assert_eq!(job.songs[0].label(), "Sneaky");
@@ -540,7 +735,7 @@ mod tests {
     #[test]
     fn failed_lookup_keeps_the_names_shown() {
         let mut job = job();
-        job.add_songs(vec![SongInfo { id: "a".into(), title: "a".into(), artists: String::new() }]);
+        job.add_songs(vec![SongInfo { id: "a".into(), title: "a".into(), artists: String::new() }], &batch());
         assert_eq!((job.songs[0].title.as_str(), job.songs[0].artists.as_str()), ("A", "x"));
     }
 }

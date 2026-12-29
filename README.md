@@ -1,6 +1,6 @@
 # uiSpot
 
-A small Windows app for [spotDL](https://github.com/spotdl/spotify-downloader). Paste a Spotify link or type a song name, press **Download**, and the songs are saved to your music folder with their tags and cover art. Or let uiSpot find the song Spotify is playing.
+A small Windows app for [spotDL](https://github.com/spotdl/spotify-downloader). Paste Spotify links or type a song name, press **Download**, and the songs are saved to your music folder with their tags and cover art. Or let uiSpot find the song Spotify is playing.
 
 The installer carries everything the app needs (spotDL, Python, FFmpeg and Deno), so there is nothing else to set up.
 
@@ -19,11 +19,15 @@ To move to a newer version, download its installer and run it; your settings and
 
 ## Features
 
-- Download a single song, an album or a playlist, with progress for each song
+- Download a single song, an album, a playlist or an artist, with progress for each song
+- **Search by name:** type a song's name, press **Download**, and pick the right one from the list
+- **Queue:** keep adding while songs download, or paste several links at once. **Up next** shows what is waiting; it is kept if you close uiSpot, and waits for **Start** when you open it again
+- Links that can't be used, such as YouTube links, are named instead of finding a random song
 - Cancel a download, or retry the songs that failed
 - **Fix match:** pick different audio when a song came out wrong
 - **From Spotify:** download the song the Spotify app on your PC is playing, without copying a link ([more below](#from-spotify))
 - **Playlists:** save playlists and albums, see which songs you already have, check for new ones and sync them
+- Songs stay listed until you close uiSpot or press **Clear list**, which keeps the files
 - Play a saved song, or show it in its folder
 - **Original quality:** keep YouTube's sound exactly as it is, in an m4a file, instead of converting it
 - Or convert to mp3, m4a, opus, flac, ogg or wav
