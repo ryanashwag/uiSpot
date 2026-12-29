@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,7 +26,7 @@ from types import SimpleNamespace
 import light_imports  # noqa: F401  before anything from spotDL
 from shortlinks import BadLink, resolve
 from spotify_speed import Prefetch, data_file, share_lookups, speed_up_lookups
-from youtube_speed import Handlers, speed_up_search, warm_up
+from youtube_speed import NOT_ASKED, Handlers, speed_up_search, warm_up
 
 _out = sys.stdout
 _lock = threading.Lock()
@@ -37,6 +38,11 @@ ATTEMPTS = 3
 # Songs worked on at once. Fewer of them use YouTube at the same time, see
 # Handlers; the others are being looked up, converted or tagged.
 SONGS_AT_ONCE = 8
+# About how much of a technical cause is sent, from its end, for Copy details. It
+# is cut between lines only: the app has yet to take names and secrets out of it,
+# and could not tell half of one for what it is.
+CAUSE_LIMIT = 8000
+LINE_LIMIT = 100_000  # a longer line is left out altogether
 
 # File name presets: (folder fields, file name template). Keys match src/main.rs.
 NAMES = {
@@ -101,6 +107,56 @@ class Pulse:
                         emit(**{**event, name: f"{event[name].rstrip('…')} ({seconds} s)"})
 
 
+class Why(str):
+    """A message that also remembers the technical cause behind it."""
+
+    def __new__(cls, message: str, cause: str = ""):
+        self = super().__new__(cls, message)
+        self.cause = cause
+        return self
+
+
+def named(exc: BaseException) -> str:
+    """The error's class and words. One that cannot give its words still has a class."""
+    try:
+        said = str(exc) or (type(exc).__doc__ or "").strip().split("\n")[0]
+        return f"{type(exc).__name__}: {said}"
+    except Exception:
+        return type(exc).__name__
+
+
+def describe_error(exc: BaseException) -> str:
+    """The error and each one behind it, the first cause last, since it is the
+    end that is kept."""
+    try:
+        steps = []
+        while exc is not None and len(steps) < 6:
+            frames = traceback.extract_tb(exc.__traceback__)[-3:]
+            # The file comes last: the app removes a path up to the end of its line.
+            lines = [f"  in {f.name}, line {f.lineno} of {f.filename}" for f in frames]
+            steps.append("\n".join([named(exc), *lines]))
+            exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+        return "\ncaused by\n".join(steps)
+    except Exception:
+        # Telling why must never lose the report that something failed.
+        return type(exc).__name__
+
+
+def caused(cause: str) -> dict:
+    """The extra field of an event that reports a failure."""
+    if not cause:
+        return {}
+    # An odd character in a name must not make the app drop the whole event.
+    cause = cause.encode("utf-8", "replace").decode("utf-8")
+    kept, size = [], 0
+    for line in reversed(cause.split("\n")):
+        kept.append(line if len(line) <= LINE_LIMIT else "(a line too long to keep)")
+        size += len(kept[-1]) + 1
+        if size > CAUSE_LIMIT:
+            break
+    return {"cause": "\n".join(reversed(kept))}
+
+
 class ErrorLog(list):
     """spotDL's shared error list, also filed under the song being processed."""
 
@@ -108,7 +164,18 @@ class ErrorLog(list):
         super().append(item)
         mine = _song_errors.get()
         if mine is not None:
-            mine.append(str(item))
+            # spotDL adds to the list while it handles the error, so this is it.
+            error = sys.exc_info()[1]
+            mine.append(Why(str(item), describe_error(error) if error else str(item)))
+
+
+def last_answer(errors: list) -> str:
+    """Why one song failed. If its last try was not even sent, what the song was
+    told before is added, at the end where it is kept."""
+    answered = [error for error in errors if NOT_ASKED not in error.cause]
+    if not answered or answered[-1] is errors[-1]:
+        return errors[-1].cause
+    return f"{errors[-1].cause}\nbefore that, for this song:\n{answered[-1].cause}"
 
 
 def friendly_error(raw: str) -> str:
@@ -532,13 +599,11 @@ def look_up_one(query: str):
     except BadLink as exc:
         return [], str(exc)
     except Exception as exc:
-        import traceback
-
         traceback.print_exc()
-        return [], lookup_error(exc)
+        return [], Why(lookup_error(exc), describe_error(exc))
     if not found:
         return [], "Nothing found for that link or name."
-    songs, message = [], ""
+    songs, message, cause = [], "", ""
     for song in found:
         # The file name needs these; some list lookups may leave them out.
         if not (song.name and song.artists and song.url):
@@ -546,11 +611,12 @@ def look_up_one(query: str):
                 song = reinit_song(song)
             except Exception as exc:
                 print(f"Could not complete song details: {exc}", file=sys.stderr)
+                cause = describe_error(exc)
         if song.name and song.artists and song.url:
             songs.append(song)
         elif "|http" in query:
             # A chosen link names one song, so losing it must be reported.
-            message = "Could not look this up on Spotify."
+            message = Why("Could not look this up on Spotify.", cause)
     return songs, message
 
 
@@ -609,8 +675,6 @@ def candidates(query: str, limit: int = 12) -> int:
     try:
         song = Song.from_url(query)
     except Exception as exc:
-        import traceback
-
         traceback.print_exc()
         emit(type="error", text=lookup_error(exc))
         return 1
@@ -683,8 +747,6 @@ def now_playing(title: str, artist: str, album: str, seconds: int) -> int:
     try:
         track = find(search, title, artist, album, seconds)
     except Exception:
-        import traceback
-
         traceback.print_exc()
         emit(type="error", text="Could not search Spotify. Check your connection and try again.")
         return 1
@@ -781,7 +843,7 @@ def download(
     # Nothing at all could be asked: say only that, so that the app can wait
     # for the connection instead of listing failures.
     if not songs and failures and all(message == OFFLINE for _, message in failures):
-        emit(type="offline")
+        emit(type="offline", **caused(getattr(failures[0][1], "cause", "")))
         return 1
     if not songs and not failures:
         emit(type="error", text="Nothing found for that link or name.")
@@ -812,16 +874,17 @@ def download(
 
     outcome = {}  # id -> ok
 
-    def report(song_id: str, ok: bool, skipped: bool = False, error: str = ""):
+    def report(song_id: str, ok: bool, skipped: bool = False, error: str = "", cause: str = ""):
         if song_id in outcome:
             return
         pulse.stop(song_id)
         outcome[song_id] = ok
         path = str(files[song_id]) if ok else ""
-        emit(type="result", id=song_id, ok=ok, skipped=skipped, error=error, path=path)
+        more = caused(cause)
+        emit(type="result", id=song_id, ok=ok, skipped=skipped, error=error, path=path, **more)
 
     for query, message in failures:
-        report(query, False, error=message)
+        report(query, False, error=message, cause=getattr(message, "cause", ""))
 
     covers = Covers()
     covers.use_for_tags()
@@ -863,7 +926,7 @@ def download(
                 done_song, result = await original(song)
             except Exception as exc:
                 done_song, result = song, None
-                mine.append(f"{type(exc).__name__}: {exc}")
+                mine.append(Why(named(exc), describe_error(exc)))
             finally:
                 handlers.give_back()
             if result is not None or not any("YT-DLP download error" in e for e in mine):
@@ -880,12 +943,14 @@ def download(
             message = friendly_error(mine[-1] if mine else "")
             if fix and message == REFUSED and "youtu" not in queries[0].split("|")[0]:
                 message = "The download from that link failed."
-            report(song_id, False, error=message)
+            cause = last_answer(mine) if mine else "spotDL made no file and gave no reason."
+            report(song_id, False, error=message, cause=cause)
             return done_song, None
         try:
             final.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            report(song_id, False, error=f"Could not create the folder: {exc.strerror}")
+            message = f"Could not create the folder: {exc.strerror}"
+            report(song_id, False, error=message, cause=describe_error(exc))
             return done_song, None
         try:
             # Either way the old file survives any earlier failure.
@@ -905,7 +970,8 @@ def download(
                     print(f"Could not remove {old}: {exc}", file=sys.stderr)
             report(song_id, True, skipped=not moved)
         except OSError as exc:
-            report(song_id, False, error=f"Could not save the file: {exc.strerror}")
+            message = f"Could not save the file: {exc.strerror}"
+            report(song_id, False, error=message, cause=describe_error(exc))
         return done_song, final
 
     downloader.pool_download = pool_download
@@ -993,10 +1059,8 @@ def main() -> int:
             args.replace,
         )
     except BaseException as exc:  # report everything to the window
-        import traceback
-
         traceback.print_exc()
-        emit(type="error", text=f"{type(exc).__name__}: {exc}")
+        emit(type="error", text=named(exc), **caused(describe_error(exc)))
         return 1
 
 

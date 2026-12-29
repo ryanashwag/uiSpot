@@ -42,6 +42,10 @@
         <button class="link" id="songs-clear" title="Only tidies this list. Your files stay." hidden>Clear list</button>
       </header>
       <progress id="progress" max="1" value="0" hidden></progress>
+      <div class="filter" id="filter" role="group" aria-label="Show" hidden>
+        <button type="button" id="show-all" aria-pressed="true">All</button>
+        <button type="button" id="show-failed" aria-pressed="false">Failed</button>
+      </div>
       <div class="columns">
         <div class="scroll">
           <p class="empty" id="no-songs"></p>
@@ -186,6 +190,10 @@
           <input type="checkbox" role="switch" id="overwrite" data-setting="overwrite">
         </div>
         <div class="setting">
+          <div><label for="notify">Tell me when downloads finish</label><small>Only while you're using another window. No sound.</small></div>
+          <input type="checkbox" role="switch" id="notify" data-setting="notify">
+        </div>
+        <div class="setting">
           <div>About uiSpot<small id="update-status"></small></div>
           <button id="update">Update</button>
         </div>
@@ -198,6 +206,7 @@
 
     <div class="message" id="message" hidden>
       <div id="detail" role="alert"></div>
+      <button type="button" id="copy-details" hidden>Copy details</button>
       <button id="dismiss" aria-label="Dismiss message">✕</button>
     </div>
   </main>

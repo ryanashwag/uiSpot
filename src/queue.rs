@@ -28,6 +28,17 @@ pub struct Item {
     pub asked: bool,
 }
 
+impl Item {
+    /// Its name, or what kind of link it is until that is known.
+    pub fn label(&self) -> &str {
+        if self.name.is_empty() {
+            links::kind(&self.url)
+        } else {
+            &self.name
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Saved {
@@ -132,7 +143,7 @@ impl Queue {
             let looking = item.name.is_empty() && !item.asked;
             QueueRow {
                 id: item.id,
-                name: if item.name.is_empty() { links::kind(&item.url).into() } else { item.name.clone() },
+                name: item.label().into(),
                 detail: if looking { "Looking up…".into() } else { item.detail.clone() },
                 cover: item.cover.clone(),
             }
@@ -140,10 +151,9 @@ impl Queue {
         QueueView { items: self.waiting.iter().map(row).collect(), paused: self.paused }
     }
 
-    /// The one being downloaded, as a name to show.
-    pub fn running(&self) -> Option<&str> {
-        let item = self.running.as_ref()?;
-        Some(if item.name.is_empty() { links::kind(&item.url) } else { &item.name })
+    /// The one being downloaded.
+    pub fn running(&self) -> Option<&Item> {
+        self.running.as_ref()
     }
 
     pub fn save(&self, file: &Path) -> std::io::Result<()> {
@@ -234,6 +244,12 @@ impl Turns {
         self.busy = false;
         self.queue.finished(offline);
         true
+    }
+
+    /// True if nothing has started since `job`, which has ended, and the app
+    /// is not closing.
+    pub fn quiet_since(&self, job: u64) -> bool {
+        !self.busy && !self.closing && job == self.job
     }
 
     pub fn close(&mut self) {
@@ -339,6 +355,30 @@ mod tests {
         turns.close();
         assert!(!turns.end(second, false) && turns.claim().is_none());
         assert_eq!(turns.queue.running.as_ref().unwrap().url, item("b").url);
+    }
+
+    #[test]
+    fn something_added_as_the_last_job_ends() {
+        // Just before: it starts at once, so the app never became idle.
+        let mut turns = Turns::default();
+        turns.queue.add(vec![item("a")]);
+        let (first, _) = turns.next().unwrap();
+        turns.queue.add(vec![item("b")]);
+        assert!(turns.end(first, false));
+        assert!(turns.next().is_some() && !turns.quiet_since(first));
+
+        // Just after: the end was summed up, but is no longer worth telling.
+        let mut turns = Turns::default();
+        turns.queue.add(vec![item("a")]);
+        let (first, _) = turns.next().unwrap();
+        assert!(turns.end(first, false) && turns.next().is_none());
+        assert!(turns.quiet_since(first));
+        turns.queue.add(vec![item("b")]);
+        turns.next().unwrap();
+        assert!(!turns.quiet_since(first));
+
+        turns.close();
+        assert!(!turns.quiet_since(2));
     }
 
     #[test]

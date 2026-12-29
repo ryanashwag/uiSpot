@@ -91,6 +91,8 @@ foreach ($private in $env:USERPROFILE, $root) {
     if ($built.IndexOf($private, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "uispot.exe contains $private" }
 }
 Copy-Item (Join-Path $root 'target\release\uispot.exe') (Join-Path $app 'uiSpot.exe') -Force
+# The picture beside the name on the finished notification.
+Copy-Item (Join-Path $root 'assets\icon.png') $app
 
 # Credits and license texts, installed with the app.
 & $python (Join-Path $root 'scripts\notices.py'); Assert-Ok 'notices'

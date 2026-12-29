@@ -23,4 +23,6 @@ if (-not $NoRun -and (Get-Process uispot -ErrorAction SilentlyContinue)) {
     throw 'Close the installed uiSpot, then try again.'
 }
 Copy-Item (Join-Path $root 'target\try\uispot.exe') $exe -Force
+# The notification's picture, which a build from before it has not got.
+Copy-Item (Join-Path $root 'assets\icon.png') $app -Force
 if (-not $NoRun) { Start-Process $exe }

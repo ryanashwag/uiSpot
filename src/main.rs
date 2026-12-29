@@ -6,11 +6,15 @@ mod files;
 mod fix;
 mod job;
 mod links;
+mod notify;
 mod now_playing;
 mod playlists;
+mod privacy;
 mod queue;
+mod report;
 mod search;
 mod system;
+mod taskbar;
 mod view;
 mod zoom;
 
@@ -28,7 +32,9 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, Theme, WebviewWindow, WindowEvent};
 
 use engine::{Control, Ended, Run};
-use job::{Batch, Job};
+use job::{Batch, Job, Ran};
+use notify::Over;
+use report::{Facts, Failure};
 use queue::{Item, Queue, Turns};
 use view::{Fix, Snapshot, Ui, View};
 
@@ -60,6 +66,8 @@ struct Settings {
     scale: Option<u32>,
     /// Light, dark, or whatever Windows uses.
     theme: Option<String>,
+    /// Say when downloads finish. Unset means yes.
+    notify: Option<bool>,
 }
 
 /// Set by scripts/build.ps1; 0 for a plain `cargo build`.
@@ -289,13 +297,17 @@ struct App {
 
 impl App {
     /// Starts job number `number`. Only with `turns` locked, so that the job
-    /// cannot end before its thread is noted.
-    fn start(&self, ui: &Ui, number: u64, mut batches: Vec<Batch>, asked: bool) {
+    /// cannot end before its thread is noted. `asked`: the user started it;
+    /// `anew`: as a new download, not to try or fix something again.
+    fn start(&self, ui: &Ui, number: u64, mut batches: Vec<Batch>, asked: bool, anew: bool) {
         let control = Arc::<Mutex<Control>>::default();
         *self.control.lock().unwrap() = control.clone();
         let (folder, quality, name, lyrics, overwrite) = ui.update(|view| {
             view.busy = true;
             view.job = number;
+            if anew {
+                view.asked_job = number;
+            }
             view.cancelling = false;
             view.has_retryable = false;
             view.update_ready = false;
@@ -315,7 +327,11 @@ impl App {
             let options = engine_options(&batch.format, &quality, &name, lyrics, replace);
             batch.extra.extend(options);
         }
-        self.job.lock().unwrap().folder = folder.clone();
+        {
+            let mut job = self.job.lock().unwrap();
+            job.folder = folder.clone();
+            job.ran = Ran { quality: quality.clone(), name: name.clone() };
+        }
         let staging = engine::new_staging(&folder);
         *self.staging.lock().unwrap() = staging.clone();
         let handle = self.handle.clone();
@@ -340,7 +356,8 @@ impl App {
         let Some((number, item)) = turns.next() else { return false };
         self.job.lock().unwrap().begin();
         let batch = Batch::new(vec![item.url], &item.format, false);
-        self.start(ui, number, vec![batch], asked);
+        // Queued songs are a new download whether or not it started by itself.
+        self.start(ui, number, vec![batch], asked, true);
         true
     }
 
@@ -349,35 +366,71 @@ impl App {
         if let Some(Err(e)) = queue_file().map(|file| turns.queue.save(&file)) {
             ui.update(|view| view.detail = format!("Could not save your queue: {e}"));
         }
-        ui.set_queue(turns.queue.view());
+        let queue = turns.queue.view();
+        // Nothing waits any more, so nothing waits for the internet.
+        if !queue.paused && ui.read(|view| view.offline) {
+            ui.update(|view| view.offline = false);
+        }
+        ui.set_queue(queue);
     }
 
     fn job_ended(&self, ui: &Ui, number: u64, ended: Ended) {
+        // Set if this was the last download.
+        let mut over = None;
         {
             let mut turns = self.turns.lock().unwrap();
-            let item = turns.queue.running().map(str::to_string);
+            let item = turns.queue.running().cloned();
             // Closing, the link stays in the queue file.
             if !turns.end(number, ended.offline) {
                 return;
             }
+            // Read under `turns`, which Cancel takes too: pressed until now, it counts.
+            let cancelled = self.control.lock().unwrap().lock().unwrap().cancelled();
             let paused = ended.offline && item.is_some();
-            if paused {
-                let why = "Could not reach Spotify, so the queue is paused. Check your \
-                           internet connection, then press Start.";
-                ui.update(|view| view.detail = why.into());
-            } else if let (Some(item), Some(why)) = (item, ended.why) {
-                ui.update(|view| view.detail = format!("{item}: {why}"));
+            let message = match (&item, ended.why) {
+                _ if paused => Some(
+                    "Could not reach Spotify, so the queue is paused. Check your internet \
+                     connection, then press Start."
+                        .to_string(),
+                ),
+                (Some(item), Some(why)) => Some(format!("{}: {why}", item.label())),
+                _ => None,
+            };
+            if let (Some(item), Some(message)) = (item, message) {
+                // Read before the next download sets its own.
+                let ran = self.job.lock().unwrap().ran_for(&item.format);
+                let failure = Failure::job(&message, &item.url, &item.format, ran, &ended.cause);
+                ui.update(|view| {
+                    view.offline = paused;
+                    view.show_failure(failure);
+                });
             }
             // The window stays busy from one job to the next.
             if !self.advance(ui, &mut turns, false) {
+                let (counts, unlisted) = self.job.lock().unwrap().take_tally();
+                over = Some(Over { counts, unlisted, paused, cancelled });
                 ui.update(|view| {
                     view.busy = false;
-                    if paused {
-                        view.status = "Paused".into();
-                    }
+                    // A Cancel that came too late to stop anything has left its words.
+                    view.cancelling = false;
+                    view.status = if paused { "Paused".into() } else { ended.status };
                 });
             }
             self.publish(ui, &turns);
+        }
+        // Windows is asked and told with nothing locked.
+        if let Some(over) = over {
+            let enabled = ui.read(|view| view.notify);
+            if let Some(notice) = notify::notice(&over, enabled, system::is_active()) {
+                let handle = self.handle.clone();
+                // Asked again right before it is shown: much may have changed.
+                let wanted = move || {
+                    let (app, ui) = (handle.state::<App>(), handle.state::<Ui>());
+                    let quiet = app.turns.lock().unwrap().quiet_since(number);
+                    quiet && ui.read(|view| view.notify) && !system::is_active()
+                };
+                notify::show(notice, app_dir().join("icon.png"), Box::new(wanted));
+            }
         }
         self.checker.job_ended(ui, ended.sync_waiting, ended.synced);
         self.describer.kick(&self.handle);
@@ -393,6 +446,9 @@ impl App {
             }
             let idle = !turns.busy();
             let added = turns.queue.add(items);
+            if added > 0 {
+                ui.update(|view| view.offline = false);
+            }
             if added > 0 && idle {
                 turns.queue.resume();
                 self.advance(ui, &mut turns, true);
@@ -405,15 +461,20 @@ impl App {
     }
 
     /// Starts a job that is not from the queue, if none is running. `prepare`
-    /// sets up the list and says what to run.
-    fn run_now(&self, ui: &Ui, prepare: impl FnOnce(&mut Job) -> Option<Vec<Batch>>) -> bool {
+    /// sets up the list and says what to run. `anew`: not a retry or a fix.
+    fn run_now(
+        &self,
+        ui: &Ui,
+        anew: bool,
+        prepare: impl FnOnce(&mut Job) -> Option<Vec<Batch>>,
+    ) -> bool {
         let mut turns = self.turns.lock().unwrap();
         if turns.busy() || turns.closing() {
             return false;
         }
         let Some(batches) = prepare(&mut self.job.lock().unwrap()) else { return false };
         let Some(number) = turns.claim() else { return false };
-        self.start(ui, number, batches, true);
+        self.start(ui, number, batches, true, anew);
         true
     }
 
@@ -447,7 +508,7 @@ impl App {
     /// Re-runs the failed or cancelled songs among `ids`, updating their rows.
     fn retry(&self, ui: &Ui, ids: Vec<String>) {
         let folder = PathBuf::from(ui.read(|view| view.folder.clone()));
-        self.run_now(ui, |job| {
+        self.run_now(ui, false, |job| {
             let rows: Vec<usize> = job.start_retry(&ids).into_iter().map(|(i, _)| i).collect();
             if rows.is_empty() {
                 return None;
@@ -497,7 +558,7 @@ impl App {
         let (folder, format) =
             ui.read(|view| (PathBuf::from(&view.folder), view.format.clone()));
         let id = self.fixing.lock().unwrap().clone();
-        self.run_now(ui, |job| {
+        self.run_now(ui, false, |job| {
             let i = job.start_fix(&id, link, &format)?;
             ui.update_songs(vec![(i, job.songs[i].clone())]);
             Some(job.plan(&[i], &folder))
@@ -513,6 +574,8 @@ impl App {
             self.control.lock().unwrap().lock().unwrap().cancel();
             self.worker.lock().unwrap().take()
         };
+        self.handle.state::<Ui>().close_taskbar();
+        notify::withdraw();
         self.checker.shut_down();
         self.finder.cancel();
         self.search.cancel();
@@ -746,8 +809,30 @@ fn dismiss(ui: State<Ui>) {
 
 /// Shows one song's error in the message box.
 #[tauri::command]
-fn explain(ui: State<Ui>, text: String) {
-    ui.update(|view| view.detail = text);
+fn explain(app: State<App>, ui: State<Ui>, id: String) {
+    let failure = {
+        let job = app.job.lock().unwrap();
+        job.position(&id).and_then(|i| Failure::of(&job.songs[i]))
+    };
+    if let Some(failure) = failure {
+        ui.update(|view| view.show_failure(failure));
+    }
+}
+
+/// The text about failure `number`, for the page to put on the clipboard. None
+/// if that is not the message in the box.
+#[tauri::command]
+fn copy_details(ui: State<Ui>, number: u64) -> Option<String> {
+    // Nothing if another failure has taken its place since the button was pressed.
+    let failure = ui.read(|view| view.failure_numbered(number).cloned())?;
+    let internal = engine_exe().with_file_name("_internal");
+    let facts = Facts {
+        build: this_build(),
+        windows: system::windows_version(),
+        spotdl: report::package_version(&internal, "spotdl"),
+        ytdlp: report::package_version(&internal, "yt_dlp"),
+    };
+    Some(report::text(&failure, &facts, &report::private()))
 }
 
 #[tauri::command]
@@ -781,6 +866,7 @@ enum Change {
     Name(String),
     Lyrics(bool),
     Overwrite(bool),
+    Notify(bool),
     Theme(String),
     Scale(u32),
 }
@@ -810,6 +896,10 @@ fn set_setting(window: WebviewWindow, ui: State<Ui>, change: Change) {
         Change::Overwrite(on) => {
             ui.update(|view| view.overwrite = on);
             remember(&ui, |s| s.overwrite = on);
+        }
+        Change::Notify(on) => {
+            ui.update(|view| view.notify = on);
+            remember(&ui, |s| s.notify = Some(on));
         }
         Change::Theme(value) => {
             let value = one_of(&THEMES, Some(&value)).to_string();
@@ -988,6 +1078,7 @@ fn setup(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         name: one_of(&NAMES, settings.name.as_deref()).into(),
         lyrics: settings.lyrics,
         overwrite: settings.overwrite,
+        notify: settings.notify.unwrap_or(true),
         theme: one_of(&THEMES, settings.theme.as_deref()).into(),
         scale: zoom::valid(settings.scale.unwrap_or(100)),
         status: "Ready".into(),
@@ -1060,6 +1151,7 @@ fn main() {
             cancel,
             dismiss,
             explain,
+            copy_details,
             fix_open,
             fix_close,
             fix_listen,
@@ -1108,6 +1200,10 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"folder":"C:\\m","update_from":null}"#).unwrap();
         assert!(old.folder.is_some() && old.format.is_none() && old.theme.is_none());
         assert!(!old.lyrics && !old.overwrite);
+        // Saved before there was such a setting: it is on.
+        assert_eq!(old.notify, None);
+        let off: Settings = serde_json::from_str(r#"{"notify":false}"#).unwrap();
+        assert_eq!(off.notify, Some(false));
     }
 
     #[test]

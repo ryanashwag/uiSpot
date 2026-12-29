@@ -9,8 +9,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::job::{parse_line, Batch, Event, Job, Outcome, State, OFFLINE};
-use crate::system::ProcessTree;
+use crate::job::{parse_line, Batch, Event, Job, Outcome, OFFLINE};
+use crate::report::Failure;
+use crate::system::{Awake, ProcessTree};
 use crate::view::Ui;
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -115,6 +116,10 @@ pub struct Ended {
     pub offline: bool,
     /// Why the whole job failed.
     pub why: Option<String>,
+    /// The technical reason behind `why` or `offline`.
+    pub cause: Arc<str>,
+    /// How it went, in a line.
+    pub status: String,
     /// Songs from a playlist sync can still be retried.
     pub sync_waiting: bool,
     /// The job was about songs from a playlist sync.
@@ -173,18 +178,22 @@ impl Run {
     }
 
     pub fn start(mut self) {
-        let mut outcome = Outcome::Completed;
+        // The PC stays awake as long as this thread works on the download.
+        let _awake = Awake::new();
+        let (mut outcome, mut failed) = (Outcome::Completed, None);
         for batch in &self.batches {
             outcome = self.run_batch(batch);
             if !matches!(outcome, Outcome::Completed) {
+                failed = Some(batch);
                 break;
             }
         }
         let ended = std::mem::replace(&mut self.ended, Box::new(|_| {}));
-        ended(self.finish(outcome));
+        ended(self.finish(outcome, failed));
     }
 
-    fn finish(&self, outcome: Outcome) -> Ended {
+    /// `failed` is the batch that ended the job early, if one did.
+    fn finish(&self, outcome: Outcome, failed: Option<&Batch>) -> Ended {
         // Before the window allows another job to use the same staging folder.
         remove_staging(&self.staging);
         let changed = self.job.lock().unwrap().finish(&outcome);
@@ -197,11 +206,23 @@ impl Run {
         let sync_waiting = job.songs.iter().any(|s| s.add_only && s.state.retryable());
         let synced = job.synced() || self.batches.iter().any(|b| b.add_only);
         drop(job);
-        let offline = matches!(outcome, Outcome::Offline);
+        let offline = matches!(outcome, Outcome::Offline(_));
         let why = match &outcome {
-            Outcome::Failed(why) => Some(why.clone()),
+            Outcome::Failed(why, _) => Some(why.clone()),
             _ => None,
         };
+        let cause = match &outcome {
+            Outcome::Failed(_, cause) | Outcome::Offline(cause) => cause.clone(),
+            _ => Arc::default(),
+        };
+        // What went wrong is told with the link and settings of where it did.
+        let about = failed.or(self.batches.first());
+        let link = match about.map(|batch| batch.queries.as_slice()) {
+            Some([only]) => only.as_str(),
+            _ => "",
+        };
+        let format = about.map_or("", |batch| batch.format.as_str());
+        let ran = self.job.lock().unwrap().ran_for(format);
         let (status, detail) = match outcome {
             Outcome::Completed if !found => ("No songs found".to_string(), None),
             Outcome::Completed if counts.failed == 0 => {
@@ -210,18 +231,18 @@ impl Run {
             Outcome::Completed => (format!("Finished: {}", counts.summary()), None),
             Outcome::Cancelled if !found => ("Cancelled".into(), None),
             Outcome::Cancelled => (format!("Cancelled: {}", counts.summary()), None),
-            Outcome::Failed(why) => ("Download failed".into(), Some(why)),
-            Outcome::Offline => ("Download failed".into(), Some(OFFLINE.into())),
+            Outcome::Failed(why, _) => ("Download failed".into(), Some(why)),
+            Outcome::Offline(_) => ("Download failed".into(), Some(OFFLINE.into())),
         };
         self.ui.update(|view| {
-            view.status = status;
+            view.status = status.clone();
             if let Some(detail) = detail {
-                view.detail = detail;
+                view.show_failure(Failure::job(&detail, link, format, ran, &cause));
             }
             view.has_retryable = retryable;
             view.cancelling = false;
         });
-        Ended { offline, why, sync_waiting, synced }
+        Ended { offline, why, cause, status, sync_waiting, synced }
     }
 
     fn run_batch(&self, batch: &Batch) -> Outcome {
@@ -246,7 +267,8 @@ impl Run {
             match control.spawn(&mut command) {
                 Ok(child) => child,
                 Err(e) => {
-                    return Outcome::Failed(format!("Could not start the download engine: {e}"))
+                    let why = format!("Could not start the download engine: {e}");
+                    return Outcome::Failed(why, format!("{e:?}").into());
                 }
             }
         };
@@ -256,12 +278,9 @@ impl Run {
         let tail = thread::spawn(move || {
             let mut lines = VecDeque::new();
             for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
-                lines.push_back(String::from_utf8_lossy(&line).trim().to_string());
-                if lines.len() > 4 {
-                    lines.pop_front();
-                }
+                keep_line(&mut lines, String::from_utf8_lossy(&line).trim_end().to_string());
             }
-            Vec::from(lines).join("\n")
+            Vec::from(lines)
         });
 
         let mut outcome = None;
@@ -292,19 +311,19 @@ impl Run {
                         self.show(&job, &[i]);
                     }
                 }
-                Event::Result { id, ok, skipped, error, path } => {
+                Event::Result { id, ok, skipped, error, path, cause } => {
                     let mut job = self.job.lock().unwrap();
                     if let Some(i) = job.result(&id, ok, skipped, error, path) {
+                        job.songs[i].cause = cause.into();
                         self.show(&job, &[i]);
-                        if let State::Failed(why) = &job.songs[i].state {
-                            let detail = format!("{}: {why}", job.songs[i].label());
-                            self.ui.update(|view| view.detail = detail);
+                        if let Some(failure) = Failure::of(&job.songs[i]) {
+                            self.ui.update(|view| view.show_failure(failure));
                         }
                     }
                 }
                 Event::Done {} => outcome = Some(Outcome::Completed),
-                Event::Error { text } => outcome = Some(Outcome::Failed(text)),
-                Event::Offline {} => outcome = Some(Outcome::Offline),
+                Event::Error { text, cause } => outcome = Some(Outcome::Failed(text, cause.into())),
+                Event::Offline { cause } => outcome = Some(Outcome::Offline(cause.into())),
             }
         }
 
@@ -319,9 +338,27 @@ impl Run {
             if cancelled {
                 Outcome::Cancelled
             } else {
-                Outcome::Failed(format!("The download engine stopped unexpectedly.\n{tail}"))
+                // The last lines are shown; Copy details gets more of them.
+                let shown: Vec<&str> =
+                    tail[tail.len().saturating_sub(4)..].iter().map(|line| line.trim()).collect();
+                let why = format!("The download engine stopped unexpectedly.\n{}", shown.join("\n"));
+                Outcome::Failed(why, tail.join("\n").into())
             }
         })
+    }
+}
+
+/// The most of the engine's last words that is kept.
+const TAIL_BYTES: usize = 16_000;
+
+/// Keeps the last lines: enough for a whole traceback, which Copy details may
+/// want. A line is kept whole or not at all, as half of a secret could not be
+/// told for what it is.
+fn keep_line(tail: &mut VecDeque<String>, line: String) {
+    let fits = line.len() <= TAIL_BYTES;
+    tail.push_back(if fits { line } else { "(a line too long to keep)".into() });
+    while tail.len() > 40 || tail.iter().map(String::len).sum::<usize>() > TAIL_BYTES {
+        tail.pop_front();
     }
 }
 
@@ -349,6 +386,22 @@ mod tests {
         child.stdout.take().unwrap().read_to_end(&mut Vec::new()).unwrap();
         child.wait().unwrap();
         assert!(started.elapsed() < Duration::from_secs(20), "something was left running");
+    }
+
+    #[test]
+    fn the_engines_last_words_are_bounded_by_whole_lines() {
+        let mut tail = VecDeque::new();
+        for n in 0..100 {
+            keep_line(&mut tail, format!("line {n}"));
+        }
+        assert_eq!((tail.len(), tail[0].as_str()), (40, "line 60"));
+        for letter in ["a", "b", "c"] {
+            keep_line(&mut tail, letter.repeat(TAIL_BYTES / 2));
+        }
+        assert_eq!(tail.len(), 2);
+        assert!(tail[0].starts_with('b') && tail[0].len() == TAIL_BYTES / 2);
+        keep_line(&mut tail, "x".repeat(TAIL_BYTES + 1));
+        assert_eq!(tail.back().unwrap(), "(a line too long to keep)");
     }
 
     #[test]

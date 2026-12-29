@@ -223,7 +223,7 @@ impl Checker {
             return false;
         }
         let format = ui.read(|view| view.format.clone());
-        app.run_now(ui, |job| {
+        app.run_now(ui, true, |job| {
             // Songs of an earlier sync are still listed, and may yet be retried.
             let synced = &mut self.0.lock().unwrap().synced;
             synced.extend(urls.iter().filter(|url| !synced.contains(url)).cloned().collect::<Vec<_>>());

@@ -5,9 +5,11 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::job::{Song, State};
+use crate::report::Failure;
+use crate::taskbar::{Shown, Taskbar};
 
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
@@ -141,10 +143,26 @@ pub struct View {
     pub status: String,
     pub summary: String,
     pub detail: String,
+    /// The latest failure put in `detail`, with what is behind it.
+    #[serde(skip)]
+    pub failure: Option<Failure>,
+    /// The number of that failure if `detail` is it, so Copy details is offered;
+    /// otherwise 0.
+    pub copyable: u64,
+    /// How many failures have been shown, which numbers them.
+    #[serde(skip)]
+    pub failures: u64,
     pub progress: f32,
     pub busy: bool,
     /// The number of the running job, which Cancel names.
     pub job: u64,
+    /// The latest job that was a new download the user started, not a retry or fix.
+    pub asked_job: u64,
+    /// The queue was paused for want of internet, and nothing has started since.
+    #[serde(skip)]
+    pub offline: bool,
+    /// Whether to say when downloads finish.
+    pub notify: bool,
     pub cancelling: bool,
     pub has_retryable: bool,
     pub settings_error: String,
@@ -157,6 +175,26 @@ pub struct View {
     pub search: Search,
     pub spotify: Spotify,
     pub playlists: Playlists,
+}
+
+impl View {
+    pub fn show_failure(&mut self, failure: Failure) {
+        self.detail = failure.message.clone();
+        self.failure = Some(failure);
+        // Two can read the same, so words do not tell them apart.
+        self.failures += 1;
+    }
+
+    /// The failure with this number, if it is still the one in the bar.
+    pub fn failure_numbered(&self, number: u64) -> Option<&Failure> {
+        self.failure.as_ref().filter(|_| number != 0 && number == self.copyable)
+    }
+
+    /// Any other message set since takes the button away.
+    fn offer_copy(&mut self) {
+        let shown = |f: &Failure| f.message == self.detail && !self.detail.is_empty();
+        self.copyable = if self.failure.as_ref().is_some_and(shown) { self.failures } else { 0 };
+    }
 }
 
 #[derive(Default)]
@@ -181,7 +219,7 @@ struct RowChange {
 
 /// What the page is told.
 enum Event {
-    View(View),
+    View(Box<View>),
     Song(RowChange),
     SongRemoved(usize),
     SongsCleared,
@@ -195,26 +233,43 @@ enum Event {
 pub struct Ui {
     events: mpsc::Sender<Event>,
     screen: Arc<Mutex<Screen>>,
+    taskbar: Arc<Taskbar>,
+    app: AppHandle,
 }
 
 impl Ui {
     pub fn new(app: AppHandle, view: View) -> Self {
         let (events, queue) = mpsc::channel();
+        let taskbar = Arc::<Taskbar>::default();
+        let (handle, bar) = (app.clone(), taskbar.clone());
         // One thread sends them all: Tauri lets events sent from the window's own
-        // thread overtake those from others.
+        // thread overtake those from others. It also keeps the taskbar in step,
+        // in the same order and with nothing locked.
         thread::spawn(move || {
+            let mut shown = Shown::default();
             for event in queue {
+                match &event {
+                    Event::View(view) => shown.view(view),
+                    Event::Queue(queue) => shown.paused = queue.paused,
+                    _ => {}
+                }
+                bar.show(handle.get_webview_window("main"), shown.bar());
                 let _ = match event {
-                    Event::View(view) => app.emit("view", view),
-                    Event::Song(change) => app.emit("song", change),
-                    Event::SongRemoved(index) => app.emit("song-removed", index),
-                    Event::SongsCleared => app.emit("songs-cleared", ()),
-                    Event::Queue(queue) => app.emit("queue", queue),
+                    Event::View(view) => handle.emit("view", view),
+                    Event::Song(change) => handle.emit("song", change),
+                    Event::SongRemoved(index) => handle.emit("song-removed", index),
+                    Event::SongsCleared => handle.emit("songs-cleared", ()),
+                    Event::Queue(queue) => handle.emit("queue", queue),
                 };
             }
         });
         let screen = Screen { view, ..Default::default() };
-        Ui { events, screen: Arc::new(Mutex::new(screen)) }
+        Ui { events, screen: Arc::new(Mutex::new(screen)), taskbar, app }
+    }
+
+    /// On closing: takes the progress off the taskbar.
+    pub fn close_taskbar(&self) {
+        self.taskbar.close(self.app.get_webview_window("main"));
     }
 
     pub fn read<T>(&self, f: impl FnOnce(&View) -> T) -> T {
@@ -224,7 +279,8 @@ impl Ui {
     pub fn update<T>(&self, f: impl FnOnce(&mut View) -> T) -> T {
         let mut screen = self.screen.lock().unwrap();
         let out = f(&mut screen.view);
-        let _ = self.events.send(Event::View(screen.view.clone()));
+        screen.view.offer_copy();
+        let _ = self.events.send(Event::View(Box::new(screen.view.clone())));
         out
     }
 
@@ -321,5 +377,30 @@ fn row(song: &Song) -> SongRow {
         can_fix: song.fixable(),
         has_file: song.file.is_some(),
         cover: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_failure_has_a_number_of_its_own() {
+        let mut view = View::default();
+        let failure = Failure { message: "A: no".into(), ..Default::default() };
+        view.show_failure(failure.clone());
+        view.offer_copy();
+        let first = view.copyable;
+        // Another song fails in the very same words.
+        view.show_failure(failure);
+        view.offer_copy();
+        assert!(first != 0 && view.copyable != first);
+        assert!(view.failure_numbered(first).is_none());
+        assert!(view.failure_numbered(view.copyable).is_some());
+
+        view.detail = "Something else".into();
+        view.offer_copy();
+        assert_eq!(view.copyable, 0);
+        assert!(view.failure_numbered(0).is_none());
     }
 }

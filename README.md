@@ -23,7 +23,10 @@ To move to a newer version, download its installer and run it; your settings and
 - **Search by name:** type a song's name, press **Download**, and pick the right one from the list
 - **Queue:** keep adding while songs download, or paste several links at once. **Up next** shows what is waiting; it is kept if you close uiSpot, and waits for **Start** when you open it again
 - Links that can't be used, such as YouTube links, are named instead of finding a random song
-- Cancel a download, or retry the songs that failed
+- Cancel a download, show only the songs that failed, or retry them
+- A Windows notification when downloads finish while you're using another window (you can turn it off in Settings), and progress on the taskbar button
+- Windows won't put the PC to sleep by itself while it downloads, when plugged in
+- **Copy details** on a failure, to paste into a bug report ([more below](#copy-details))
 - **Fix match:** pick different audio when a song came out wrong
 - **From Spotify:** download the song the Spotify app on your PC is playing, without copying a link ([more below](#from-spotify))
 - **Playlists:** save playlists and albums, see which songs you already have, check for new ones and sync them
@@ -48,6 +51,15 @@ Hear something you like? Get it without copying a link:
 If you change songs, press **Check again**. A paused song works too. If Spotify is closed, uiSpot shows the last song it saw there while uiSpot was open.
 
 There is no login: Windows tells uiSpot which song the app is playing. uiSpot only sees the Spotify app for Windows, so songs playing in a browser or on your phone don't show up.
+
+## Copy details
+
+When something fails, the message at the bottom has a **Copy details** button. It copies a short report that you can paste into a [GitHub issue](https://github.com/ryanashwag/uiSpot/issues). Nothing is sent anywhere: the text only goes to your clipboard when you press the button.
+
+- **In it:** the uiSpot, Windows, spotDL and yt-dlp versions; your format, quality and file name settings; the song's title, artists and Spotify link; the message you saw and the technical error behind it.
+- **Left out:** your Windows user name and computer name, folders and file paths, e-mail and IP addresses, passwords, keys and cookies, and web addresses other than Spotify links.
+
+Song and artist names are part of it, so read it through before you post it.
 
 ## How it gets the music
 

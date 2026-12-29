@@ -234,6 +234,13 @@ begin
     RegDeleteValue(HKA, '{#Record}', 'EnginePerBuild');
     RegDeleteValue(HKA, '{#Record}', 'LegacyEngine');
     RegDeleteKeyIfEmpty(HKA, '{#Record}');
+    // What src\notify.rs writes so that Windows can name the notification, and
+    // what Windows then keeps about it. A test build leaves the real ones alone.
+#if Name == "uiSpot"
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\AppUserModelId\uiSpot.App');
+    RegDeleteKeyIncludingSubkeys(HKCU,
+      'Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\uiSpot.App');
+#endif
   end;
 end;
 

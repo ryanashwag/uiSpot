@@ -1,11 +1,12 @@
 //! The few Windows calls the app makes itself. All of its unsafe code is here.
 
 use std::io;
+use std::marker::PhantomData;
 use std::mem::{size_of_val, zeroed};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, Prefix};
 use std::process::Child;
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS};
 use windows_sys::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
@@ -15,9 +16,17 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Power::{
+    SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+};
+use windows_sys::Win32::System::Registry::{
+    RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_DWORD,
+    RRF_RT_REG_SZ,
+};
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SetForegroundWindow,
+    ShowWindow, SW_RESTORE,
 };
 
 fn wide(text: &str) -> Vec<u16> {
@@ -85,21 +94,120 @@ pub fn only_instance() -> bool {
         error == ERROR_ALREADY_EXISTS || (handle.is_null() && error == ERROR_ACCESS_DENIED)
     };
     if taken {
-        // The class name is set in tauri.conf.json; the title alone would also match an
-        // Explorer window showing the uiSpot music folder.
-        let (class, title) = (wide("uiSpotWindow"), wide("uiSpot"));
-        // SAFETY: NUL-terminated strings; a window that is gone is simply refused.
-        unsafe {
-            let window = FindWindowW(class.as_ptr(), title.as_ptr());
-            if !window.is_null() {
-                if IsIconic(window) != 0 {
-                    ShowWindow(window, SW_RESTORE);
-                }
-                SetForegroundWindow(window);
-            }
-        }
+        bring_forward();
     }
     !taken
+}
+
+/// Puts uiSpot's window in front, out of the taskbar if it is minimised.
+pub fn bring_forward() {
+    // The class name is set in tauri.conf.json; the title alone would also match an
+    // Explorer window showing the uiSpot music folder.
+    let (class, title) = (wide("uiSpotWindow"), wide("uiSpot"));
+    // SAFETY: NUL-terminated strings; a window that is gone is simply refused.
+    unsafe {
+        let window = FindWindowW(class.as_ptr(), title.as_ptr());
+        if !window.is_null() {
+            if IsIconic(window) != 0 {
+                ShowWindow(window, SW_RESTORE);
+            }
+            SetForegroundWindow(window);
+        }
+    }
+}
+
+/// True if the window in use is one of ours and not minimised.
+pub fn is_active() -> bool {
+    // SAFETY: a window that is gone by now gives no process; the id has room.
+    unsafe {
+        let window = GetForegroundWindow();
+        let mut owner = 0;
+        !window.is_null()
+            && GetWindowThreadProcessId(window, &mut owner) != 0
+            && owner == GetCurrentProcessId()
+            && IsIconic(window) == 0
+    }
+}
+
+/// Keeps Windows from going to sleep by itself while this lives; the screen may
+/// still turn off. It counts for the thread that made it, so it stays on it.
+pub struct Awake(PhantomData<*const ()>);
+
+impl Awake {
+    pub fn new() -> Option<Awake> {
+        // SAFETY: only flags are passed.
+        let before = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        (before != 0).then_some(Awake(PhantomData))
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        // SAFETY: only a flag is passed.
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+    }
+}
+
+/// Writes a text under HKEY_CURRENT_USER, making the key if it is not there.
+pub fn set_user_value(key: &str, name: &str, value: &str) -> io::Result<()> {
+    let (key, name, value) = (wide(key), wide(name), wide(value));
+    let bytes = u32::try_from(size_of_val(value.as_slice())).map_err(io::Error::other)?;
+    // SAFETY: NUL-terminated strings, and the value with its own size in bytes.
+    let code = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            REG_SZ,
+            value.as_ptr().cast(),
+            bytes,
+        )
+    };
+    match code {
+        0 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
+
+/// Such as "Windows 11 25H2 (build 26100.1234)".
+pub fn windows_version() -> String {
+    let key = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    let read = |name: &str, kind: u32, data: &mut [u16]| {
+        let name = wide(name);
+        let mut bytes = size_of_val(data) as u32;
+        // SAFETY: NUL-terminated strings, and the buffer with its size in bytes.
+        let code = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                name.as_ptr(),
+                kind,
+                null_mut(),
+                data.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        code == 0
+    };
+    let text = |name: &str| {
+        let mut data = [0u16; 64];
+        let found = read(name, RRF_RT_REG_SZ, &mut data);
+        let end = data.iter().position(|&c| c == 0).unwrap_or(0);
+        if found { String::from_utf16_lossy(&data[..end]) } else { String::new() }
+    };
+    let mut update = [0u16; 2];
+    let update = read("UBR", RRF_RT_REG_DWORD, &mut update)
+        .then(|| u32::from(update[0]) | u32::from(update[1]) << 16);
+    let build = text("CurrentBuild");
+    // The registry still calls Windows 11 "Windows 10"; the build tells them apart.
+    let name = match build.parse::<u32>() {
+        Ok(number) if number >= 22000 => "Windows 11",
+        Ok(_) => "Windows 10",
+        Err(_) => "Windows",
+    };
+    let version = text("DisplayVersion");
+    let update = update.map_or_else(String::new, |u| format!(".{u}"));
+    format!("{name} {version} (build {build}{update})")
 }
 
 /// True for a full path on a drive of this computer: not relative, which would
@@ -144,6 +252,25 @@ mod tests {
             sha256(b"abc").as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
+    }
+
+    #[test]
+    fn stays_awake_only_while_held() {
+        // What this thread had asked for is returned by each call.
+        let asked = || unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        asked();
+        let awake = Awake::new().expect("Windows accepted it");
+        // SAFETY: only flags are passed.
+        let held = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        assert_eq!(held, ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        drop(awake);
+        assert_eq!(asked(), ES_CONTINUOUS, "released");
+    }
+
+    #[test]
+    fn names_this_windows() {
+        let version = windows_version();
+        assert!(version.starts_with("Windows 1") && version.contains("(build "), "{version}");
     }
 
     #[test]

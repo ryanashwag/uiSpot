@@ -94,7 +94,7 @@ function songTile(song) {
   const state = el("div", "state", song.status);
   state.title = song.status;
   if (song.error) {
-    const explain = () => invoke("explain", { text: `${song.title}: ${song.error}` });
+    const explain = () => invoke("explain", { id: song.id });
     cover.addEventListener("click", explain);
     state.addEventListener("click", explain);
     state.tabIndex = 0;
@@ -108,8 +108,12 @@ function songTile(song) {
 }
 
 function drawSong(index) {
-  const next = songTile(songs[index]);
+  const song = songs[index];
+  const next = songTile(song);
   const old = tiles[index];
+  if (filtering && song.canRetry) kept.add(song.id);
+  // Before the keyboard is put back: a hidden tile cannot take it.
+  next.hidden = filteredOut(song);
   if (old) {
     // Keep the keyboard where it was.
     const focused = old.contains(document.activeElement) && document.activeElement.getAttribute("aria-label");
@@ -120,6 +124,40 @@ function drawSong(index) {
   }
   tiles[index] = next;
   drawEmpty();
+  drawFilter();
+}
+
+// ---- Only the songs that failed
+
+let filtering = false;
+// The songs it shows: those that had failed when it was pressed, or have since.
+const kept = new Set();
+// The job that replaced a row it showed with that row's songs.
+let adopting = 0;
+
+const filteredOut = (song) => filtering && !kept.has(song.id);
+
+function drawFilter() {
+  const failed = songs.filter((song) => song.canRetry).length;
+  const row = $("filter");
+  const needed = filtering || (failed > 0 && failed < songs.length);
+  if (!needed && row.contains(document.activeElement)) $("query").focus();
+  row.hidden = !needed;
+  $("show-all").textContent = `All (${songs.length})`;
+  $("show-failed").textContent = `Failed (${failed})`;
+  $("show-all").setAttribute("aria-pressed", !filtering);
+  $("show-failed").setAttribute("aria-pressed", filtering);
+}
+
+// Hides tiles rather than building them again.
+function setFilter(on) {
+  filtering = on;
+  adopting = 0;
+  kept.clear();
+  if (on) for (const song of songs) if (song.canRetry) kept.add(song.id);
+  tiles.forEach((tile, i) => { tile.hidden = filteredOut(songs[i]); });
+  stopReveal();
+  drawFilter();
 }
 
 // A new download goes below the earlier ones, so its first song is brought into
@@ -137,14 +175,23 @@ function followNew(before) {
   stay = false;
 }
 
-function reveal(index) {
-  if (!follow) return;
+function stopReveal() {
   follow = false;
+  clearTimeout(revealing);
+}
+
+function reveal(index) {
+  if (!follow || tiles[index].hidden) return;
+  follow = false;
+  // By name, not by place: rows above it may be gone by then.
+  const { id } = songs[index];
+  const { job } = view;
   // Once the rest of its songs are there, so that it can go to the top.
   revealing = setTimeout(() => {
     const list = $("songs").parentElement;
-    if (!tiles[index] || !list.clientHeight) return;
-    const [tile, room] = [tiles[index], list].map((node) => node.getBoundingClientRect());
+    const node = tiles[songs.findIndex((song) => song.id === id)];
+    if (view.job !== job || !node || node.hidden || !list.clientHeight) return;
+    const [tile, room] = [node, list].map((each) => each.getBoundingClientRect());
     const middle = (tile.top + tile.bottom) / 2;
     if (middle < room.top || middle > room.bottom) list.scrollTop += tile.top - room.top - 4;
   }, 150);
@@ -157,10 +204,7 @@ function useAudio(url) {
 
 // Whoever scrolls away is left there.
 for (const act of ["wheel", "pointerdown", "keydown"]) {
-  $("songs").parentElement.addEventListener(act, () => {
-    follow = false;
-    clearTimeout(revealing);
-  }, { passive: true });
+  $("songs").parentElement.addEventListener(act, stopReveal, { passive: true });
 }
 
 function drawEmpty() {
@@ -443,6 +487,36 @@ function closeList() {
   draw(view);
 }
 
+// ---- The message at the bottom
+
+let copied;
+
+function resetCopy() {
+  clearTimeout(copied);
+  $("copy-details").textContent = "Copy details";
+}
+
+async function copyDetails() {
+  // By number: two failures can read the same.
+  const number = view.copyable;
+  let said = "Copied";
+  try {
+    const text = await invoke("copy_details", { number });
+    if (!text) return;
+    await navigator.clipboard.writeText(text);
+  } catch {
+    said = "Could not copy";
+  }
+  // Something else may be showing by now.
+  if (view.copyable !== number) return;
+  resetCopy();
+  $("copy-details").textContent = said;
+  // Emptied first, or the same words are not read out a second time.
+  announce("");
+  setTimeout(() => announce(said), 50);
+  copied = setTimeout(resetCopy, 2000);
+}
+
 // ---- Everything else
 
 function applyTheme() {
@@ -483,7 +557,7 @@ function draw(next) {
   $("folder-name").title = view.folder;
 
   for (const id of ["format", "quality", "name", "theme", "scale"]) $(id).value = view[id];
-  for (const id of ["lyrics", "overwrite"]) $(id).checked = view[id];
+  for (const id of ["lyrics", "overwrite", "notify"]) $(id).checked = view[id];
   const original = view.format === "original";
   $("format").title = original ? "Keeps YouTube's sound as it is, in an m4a file" : "";
   $("example").textContent = `Example: ${EXAMPLES[view.name]}.${original ? "m4a" : view.format}`;
@@ -506,6 +580,13 @@ function draw(next) {
   $("retry-failed").hidden = busy || !view.hasRetryable;
   $("progress").hidden = !busy;
   $("progress").value = view.progress;
+
+  // A new download is not hidden behind the filter. Nor is it needed once a
+  // job has ended with nothing left that failed.
+  const fresh = before && before.askedJob !== view.askedJob;
+  const mended = before?.busy && !busy && !songs.some((song) => song.canRetry);
+  if (filtering && (fresh || mended)) setFilter(false);
+  if (!busy) adopting = 0;
 
   followNew(before);
   // The buttons on each song depend on whether a job is running.
@@ -553,6 +634,8 @@ function draw(next) {
 
   $("message").hidden = !view.detail;
   if ($("detail").textContent !== view.detail) $("detail").textContent = view.detail;
+  if (before?.detail !== view.detail || before.copyable !== view.copyable) resetCopy();
+  $("copy-details").hidden = !view.copyable;
 }
 
 function show(name) {
@@ -608,6 +691,9 @@ for (const [id, command] of [
 ]) {
   $(id).addEventListener("click", () => invoke(command));
 }
+$("copy-details").addEventListener("click", copyDetails);
+$("show-all").addEventListener("click", () => setFilter(false));
+$("show-failed").addEventListener("click", () => { if (!filtering) setFilter(true); });
 // The button goes away with the list, so the keyboard moves on.
 $("songs-clear").addEventListener("click", async () => {
   await invoke("songs_clear");
@@ -643,6 +729,24 @@ document.addEventListener("contextmenu", (e) => {
 });
 dark.addEventListener("change", applyTheme);
 
+function songChanged({ index, row }) {
+  // Its songs, also those that were listed already.
+  if (adopting && adopting === view?.job) kept.add(row.id);
+  songs[index] = row;
+  drawSong(index);
+  reveal(index);
+}
+
+function songRemoved(index) {
+  const [gone] = songs.splice(index, 1);
+  for (const tile of tiles.splice(index, 1)) tile.remove();
+  clearTimeout(revealing);
+  // A link that failed before has worked now: show its songs in its place.
+  if (kept.delete(gone?.id)) adopting = view.job;
+  drawEmpty();
+  drawFilter();
+}
+
 async function start() {
   // Listen first, so nothing is missed while the snapshot is on its way.
   await listen("view", (e) => draw(e.payload));
@@ -654,18 +758,11 @@ async function start() {
     songs = [];
     tiles.length = 0;
     $("songs").replaceChildren();
+    setFilter(false);
     drawEmpty();
   });
-  await listen("song", (e) => {
-    songs[e.payload.index] = e.payload.row;
-    drawSong(e.payload.index);
-    reveal(e.payload.index);
-  });
-  await listen("song-removed", (e) => {
-    songs.splice(e.payload, 1);
-    for (const tile of tiles.splice(e.payload, 1)) tile.remove();
-    drawEmpty();
-  });
+  await listen("song", (e) => songChanged(e.payload));
+  await listen("song-removed", (e) => songRemoved(e.payload));
   const now = await invoke("snapshot");
   songs = now.songs;
   songs.forEach((_, i) => drawSong(i));

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
@@ -23,11 +24,21 @@ pub enum Event {
         /// Where the song's file is, when `ok`.
         #[serde(default)]
         path: Option<PathBuf>,
+        /// The technical reason for `error`, for Copy details.
+        #[serde(default)]
+        cause: String,
     },
     Done {},
     /// Nothing could be looked up for want of a connection.
-    Offline {},
-    Error { text: String },
+    Offline {
+        #[serde(default)]
+        cause: String,
+    },
+    Error {
+        text: String,
+        #[serde(default)]
+        cause: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -77,6 +88,18 @@ pub struct Song {
     pub format: String,
     /// From a playlist sync: never replace files, on the first run or a retry.
     pub add_only: bool,
+    /// The technical reason it failed, for Copy details. Shared, as songs that
+    /// failed together have the same one.
+    pub cause: Arc<str>,
+    /// The settings it was last downloaded with.
+    pub ran: Ran,
+}
+
+/// The settings a download was started with that its format does not say.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Ran {
+    pub quality: String,
+    pub name: String,
 }
 
 impl Song {
@@ -122,9 +145,10 @@ impl Batch {
 pub enum Outcome {
     Completed,
     Cancelled,
-    Failed(String),
-    /// Nothing could even be looked up: there is no internet.
-    Offline,
+    /// What to say, and the technical reason.
+    Failed(String, Arc<str>),
+    /// Nothing could even be looked up: there is no internet. The technical reason.
+    Offline(Arc<str>),
 }
 
 #[derive(Default, PartialEq, Debug)]
@@ -170,11 +194,27 @@ pub struct Job {
     run: Vec<usize>,
     /// The run is about songs that came from a playlist sync.
     synced: bool,
+    /// The settings chosen for the current run. `ran_for` says how they apply.
+    pub ran: Ran,
+    /// The songs worked on since the app last became busy.
+    touched: HashSet<String>,
+    /// Downloads since then that failed before any song was listed.
+    unlisted: usize,
 }
 
 impl Job {
     pub fn position(&self, id: &str) -> Option<usize> {
         self.index.get(id).copied()
+    }
+
+    /// The settings a song asked for in `format` runs with: the original is not
+    /// converted, whatever the quality setting says.
+    pub fn ran_for(&self, format: &str) -> Ran {
+        let mut ran = self.ran.clone();
+        if format == crate::ORIGINAL {
+            ran.quality = "auto".into();
+        }
+        ran
     }
 
     /// Starts on something new: the songs listed stay, the counting begins again.
@@ -201,6 +241,7 @@ impl Job {
                 continue;
             }
             song.state = State::Waiting;
+            song.cause = Arc::default();
             self.synced |= song.add_only;
             self.run.push(i);
             picked.push((i, id.clone()));
@@ -218,6 +259,7 @@ impl Job {
         song.source = Some(link);
         song.format = format.into();
         song.state = State::Waiting;
+        song.cause = Arc::default();
         self.synced = song.add_only;
         self.run = vec![i];
         Some(i)
@@ -317,6 +359,7 @@ impl Job {
                     // replace, and so delete, that file.
                     if joins || song.format != batch.format {
                         song.state = State::Waiting;
+                        song.cause = Arc::default();
                         song.file = None;
                         song.saved_in = PathBuf::new();
                     }
@@ -336,13 +379,17 @@ impl Job {
                         source: None,
                         format: String::new(),
                         add_only: false,
+                        cause: Arc::default(),
+                        ran: Ran::default(),
                     });
                     i
                 }
             };
+            let ran = self.ran_for(&batch.format);
             let song = &mut self.songs[i];
             song.format = batch.format.clone();
             song.add_only = batch.add_only;
+            song.ran = ran;
             // A failed lookup only knows the link; keep the names already shown.
             if song.title.is_empty() || info.title != info.id {
                 song.title = info.title;
@@ -384,23 +431,36 @@ impl Job {
             (false, _) if error.is_empty() => State::Failed("Unknown error".into()),
             (false, _) => State::Failed(error),
         };
+        self.songs[i].cause = Arc::default();
         Some(i)
     }
 
     /// Ends the run: marks what is unfinished and returns the rows changed.
     pub fn finish(&mut self, outcome: &Outcome) -> Vec<usize> {
+        // A download that failed before it could say what it was about.
+        if self.run.is_empty() && matches!(outcome, Outcome::Failed(..) | Outcome::Offline(_)) {
+            self.unlisted += 1;
+        }
         let mut rows = Vec::new();
         for &i in &self.run {
             let song = &mut self.songs[i];
+            self.touched.insert(song.id.clone());
             if !song.state.unfinished() {
                 continue;
             }
             song.state = match outcome {
                 Outcome::Completed => State::Failed("The engine reported no result".into()),
                 Outcome::Cancelled => State::Cancelled,
-                Outcome::Failed(why) => State::Failed(why.clone()),
-                Outcome::Offline => State::Failed(OFFLINE.into()),
+                Outcome::Failed(why, _) => State::Failed(why.clone()),
+                Outcome::Offline(_) => State::Failed(OFFLINE.into()),
             };
+            let format = song.format.clone();
+            song.cause = match outcome {
+                Outcome::Failed(_, cause) | Outcome::Offline(cause) => cause.clone(),
+                _ => Arc::default(),
+            };
+            let ran = self.ran_for(&format);
+            self.songs[i].ran = ran;
             rows.push(i);
         }
         rows
@@ -409,6 +469,14 @@ impl Job {
     /// The songs of the current run.
     pub fn counts(&self) -> Counts {
         count(self.run.iter().map(|&i| &self.songs[i]))
+    }
+
+    /// How the songs worked on since the app last became busy have ended, each
+    /// counted once, and how many downloads listed none. Counting starts over.
+    pub fn take_tally(&mut self) -> (Counts, usize) {
+        let touched = std::mem::take(&mut self.touched);
+        let counts = count(self.songs.iter().filter(|song| touched.contains(&song.id)));
+        (counts, std::mem::take(&mut self.unlisted))
     }
 
     /// Every song on the screen.
@@ -498,6 +566,9 @@ mod tests {
             parse_line("@@{\"type\":\"done\",\"ok\":1,\"failed\":0}\r"),
             Some(Event::Done {})
         ));
+        let line = r#"@@{"type":"result","id":"u","ok":false,"error":"e","cause":"c"}"#;
+        assert!(matches!(parse_line(line), Some(Event::Result { cause, .. }) if cause == "c"));
+        assert!(matches!(parse_line(r#"@@{"type":"offline"}"#), Some(Event::Offline { .. })));
         let line = r#"@@{"type":"songs","songs":[{"id":"u","title":"t","artists":"a"}]}"#;
         assert!(matches!(parse_line(line), Some(Event::Songs { songs }) if songs[0].title == "t"));
     }
@@ -720,6 +791,81 @@ mod tests {
         job.remove_resolved(&plan[1].queries, &[info(id)]);
         job.add_songs(vec![info(id)], &plan[1]);
         assert_eq!((&job.songs[0].state, &job.songs[0].file), (&State::Waiting, &None));
+    }
+
+    #[test]
+    fn counted_once_over_all_downloads_since_idle() {
+        let mut job = job();
+        job.result("a", true, false, String::new(), None);
+        job.result("b", false, false, "no".into(), None);
+        job.finish(&Outcome::Cancelled);
+        // The next in the queue lists "a" again, and one more.
+        job.begin();
+        job.add_songs(vec![info("a"), info("d")], &batch());
+        job.result("a", true, true, String::new(), None);
+        job.result("d", true, false, String::new(), None);
+        job.finish(&Outcome::Completed);
+        let (counts, unlisted) = job.take_tally();
+        assert_eq!(counts, Counts { total: 4, saved: 1, skipped: 1, failed: 1, cancelled: 1 });
+        assert_eq!(unlisted, 0);
+
+        // Busy anew: only what is worked on from here.
+        job.start_retry(&["b".into()]);
+        job.result("b", true, false, String::new(), None);
+        job.finish(&Outcome::Completed);
+        assert_eq!(job.take_tally(), (Counts { total: 1, saved: 1, ..Default::default() }, 0));
+
+        // A link that could not even be listed.
+        job.begin();
+        job.finish(&Outcome::Failed("no".into(), "".into()));
+        assert_eq!(job.take_tally(), (Counts::default(), 1));
+    }
+
+    #[test]
+    fn two_songs_keep_their_own_cause_and_settings() {
+        let ran = Ran { quality: "96k".into(), name: "title".into() };
+        let mut job = Job { ran, ..Default::default() };
+        job.add_songs(vec![info("a"), info("b")], &batch());
+        for (id, cause) in [("b", "second"), ("a", "first")] {
+            let i = job.result(id, false, false, "no".into(), None).unwrap();
+            job.songs[i].cause = cause.into();
+        }
+        // Another download, with other settings.
+        job.ran = Ran { quality: "128k".into(), name: "artist-title".into() };
+        job.begin();
+        job.add_songs(vec![info("c")], &batch());
+        let older = crate::report::Failure::of(&job.songs[0]).unwrap();
+        assert_eq!((older.message.as_str(), &*older.cause), ("A: no", "first"));
+        assert_eq!((older.ran.quality.as_str(), older.ran.name.as_str()), ("96k", "title"));
+    }
+
+    #[test]
+    fn each_batch_has_its_own_settings() {
+        let ran = Ran { quality: "128k".into(), name: "title".into() };
+        let mut job = Job { ran, ..Default::default() };
+        job.add_songs(vec![info("a")], &Batch::new(Vec::new(), "original", false));
+        job.add_songs(vec![info("b")], &Batch::new(Vec::new(), "mp3", false));
+        let quality = |job: &Job| [0, 1].map(|i| job.songs[i].ran.quality.clone());
+        assert_eq!(quality(&job), ["auto", "128k"]);
+        // Also for songs a failing engine never reported on.
+        job.finish(&Outcome::Failed("engine".into(), "trace".into()));
+        assert_eq!(quality(&job), ["auto", "128k"]);
+        assert_eq!(job.ran_for("original").quality, "auto");
+        assert_eq!(job.ran_for("flac").quality, "128k");
+        // They share the one trace.
+        assert!(Arc::ptr_eq(&job.songs[0].cause, &job.songs[1].cause));
+    }
+
+    #[test]
+    fn a_cause_stays_with_its_song_until_it_is_tried_again() {
+        let mut job = job();
+        job.result("a", false, false, "no".into(), None);
+        job.songs[0].cause = "why".into();
+        job.finish(&Outcome::Failed("engine".into(), "trace".into()));
+        assert_eq!(&*job.songs[0].cause, "why");
+        assert_eq!(&*job.songs[1].cause, "trace");
+        job.start_retry(&["a".into()]);
+        assert!(job.songs[0].cause.is_empty());
     }
 
     #[test]

@@ -686,5 +686,120 @@ class Budget(unittest.TestCase):
         self.assertLessEqual(len(asked) - asked.count("web_embedded"), 4 * 2)
 
 
+class Causes(unittest.TestCase):
+    """What Copy details is given about a failure."""
+
+    def download(self, links, answer):
+        """Runs the engine over songs whose audio is `links`. Returns the results."""
+        songs = [song(f"Song {n}", n) for n in range(len(links))]
+        found = []
+
+        def metadata(provider, url, download=False):
+            try:
+                raise RuntimeError(answer(url))
+            except RuntimeError as exc:
+                raise AudioProviderError(f"YT-DLP download error - {url}") from exc
+
+        def emit(**event):
+            if event["type"] == "result":
+                found.append(event)
+
+        sleep = asyncio.sleep
+        out = Path(tempfile.mkdtemp())
+        import spotdl.download.downloader as downloader_module
+
+        patches = [
+            mock.patch.object(engine, "start_spotdl", lambda queries: None),
+            mock.patch.object(engine, "warm_up", lambda downloader: None),
+            mock.patch.object(engine, "look_up", lambda queries: (songs, [])),
+            mock.patch.object(engine, "emit", emit),
+            mock.patch.object(AudioProvider, "get_download_metadata", metadata),
+            mock.patch.object(YouTubeMusic, "search", lambda self, about, *_: links[about.track_number]),
+            mock.patch.object(asyncio, "sleep", lambda seconds, *args: sleep(seconds / 100, *args)),
+            mock.patch.object(youtube_speed, "DOWNLOAD_RESTS", (0.01, 0.02, 600)),
+            mock.patch.object(downloader_module, "AudioProvider", AudioProvider),
+        ]
+        with contextlib.ExitStack() as stack, contextlib.redirect_stderr(io.StringIO()):
+            for patch in patches:
+                stack.enter_context(patch)
+            engine.download(["x"], str(out), str(out / "job"), "mp3", ["youtube-music"])
+        return {each["id"]: each for each in found}
+
+    def test_two_songs_failing_at_once_keep_their_own_cause(self):
+        together = threading.Barrier(2)
+
+        def answer(url):
+            with contextlib.suppress(threading.BrokenBarrierError):
+                together.wait(5)
+            return f"broken because of {url.rsplit('/', 1)[1]}"
+
+        found = self.download([f"https://soundcloud.com/a/{name}" for name in ("one", "two")], answer)
+        for number, mine, other in ((0, "one", "two"), (1, "two", "one")):
+            result = found[f"https://open.spotify.com/track/id{number}"]
+            # What is shown stays as it was.
+            self.assertEqual(result["error"], engine.REFUSED)
+            self.assertTrue(result["cause"].startswith("AudioProviderError: YT-DLP download error"))
+            # The first cause comes last, where it survives being shortened.
+            self.assertIn(f"RuntimeError: broken because of {mine}", result["cause"].split("caused by")[-1])
+            self.assertNotIn(f"because of {other}", result["cause"])
+
+    def test_a_refusal_is_told_even_when_youtube_is_left_alone(self):
+        found = self.download(
+            ["https://youtube.com/watch?v=x"], lambda url: "Sign in to confirm you're not a bot"
+        )
+        [result] = found.values()
+        self.assertIn("RuntimeError: Sign in to confirm", result["cause"])
+
+    def test_a_song_that_was_not_asked_about_borrows_no_other_songs_answer(self):
+        folder = Path(tempfile.mkdtemp())
+        handlers = youtube_speed.Handlers(AudioProvider, "mp3", folder / "state.json")
+        handlers.gate = youtube_speed.Gate(threading.BoundedSemaphore(1), (600,))
+        handlers.gate.refused(time.monotonic())
+        with self.assertRaises(AudioProviderError) as raised:
+            handlers._download(None, "https://youtube.com/watch?v=mine")
+        why = engine.describe_error(raised.exception)
+        self.assertTrue(why.split("caused by\n")[1].startswith(f"Refused: {youtube_speed.NOT_ASKED}"))
+
+        # What this song itself was told before comes last, where it is kept.
+        own = engine.Why("x", "RuntimeError: its own answer")
+        later = engine.Why("x", why)
+        self.assertTrue(engine.last_answer([own, later]).endswith("RuntimeError: its own answer"))
+        self.assertEqual(engine.last_answer([later, own]), own.cause)
+        self.assertEqual(engine.last_answer([later]), why)
+
+    def test_an_error_that_cannot_be_put_in_words_is_still_reported(self):
+        class Broken(Exception):
+            def __str__(self):
+                raise RuntimeError("no words")
+
+        try:
+            try:
+                raise Broken()
+            except Broken as exc:
+                raise ValueError("outer") from exc
+        except ValueError as exc:
+            why = engine.describe_error(exc)
+        self.assertIn("ValueError: outer", why)
+        self.assertEqual(engine.named(Broken()), "Broken")
+        self.assertIn("\ncaused by\nBroken\n", why)
+        with mock.patch.object(engine.traceback, "extract_tb", side_effect=OSError):
+            self.assertEqual(engine.describe_error(Broken()), "Broken")
+
+    def test_the_cause_is_cut_between_lines_only(self):
+        self.assertEqual(engine.caused(""), {})
+        # A long message keeps both its start and its end: the app has to see it
+        # whole to tell what is private in it.
+        message = "Error: " + "secret-" * 2000 + "the reason"
+        long = "older\n" + message + "\n  in f, line 1 of x.py"
+        self.assertEqual(engine.caused(long)["cause"], message + "\n  in f, line 1 of x.py")
+        lines = "\n".join(f"line {n}" for n in range(3000))
+        kept = engine.caused(lines)["cause"]
+        self.assertTrue(lines.endswith("\n" + kept) and len(kept) < engine.CAUSE_LIMIT + 20)
+        huge = "a" * (engine.LINE_LIMIT + 1) + "\nthe end"
+        self.assertEqual(engine.caused(huge)["cause"], "(a line too long to keep)\nthe end")
+        # Half a surrogate pair, from an odd file name, must not spoil the event.
+        self.assertEqual(engine.caused("a \udcff b")["cause"], "a ? b")
+
+
 if __name__ == "__main__":
     unittest.main(warnings="ignore")

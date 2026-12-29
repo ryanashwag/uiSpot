@@ -137,6 +137,17 @@ class Offline(unittest.TestCase):
         with patched, contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(engine.look_up_one(SHORT), ([], engine.OFFLINE))
 
+    def test_the_technical_cause_goes_with_the_message(self):
+        refused = spotapi.exceptions.SongError("Could not get song info", error="429")
+        why = self.look_up(refused)
+        self.assertEqual(why, "Could not look this up on Spotify.")
+        self.assertIn("SongError: Could not get song info", why.cause)
+        seen = self.download([(TRACK, engine.Why(engine.OFFLINE, "ConnectionError: refused"))])
+        self.assertEqual(seen, [{"type": "offline", "cause": "ConnectionError: refused"}])
+        rows = self.download([(TRACK, why)])
+        result = next(event for event in rows if event["type"] == "result")
+        self.assertEqual((result["error"], result["cause"]), (why, why.cause))
+
     def download(self, failures):
         """A run in which no song was found."""
         here = os.getcwd()

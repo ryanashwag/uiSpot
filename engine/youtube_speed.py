@@ -69,6 +69,10 @@ class Refused(Exception):
     """Not asked, because the service refused shortly before."""
 
 
+# What a song that was not asked about is told, and nothing of another song's.
+NOT_ASKED = "YouTube was refusing downloads at that moment, so it was not asked."
+
+
 class Gate:
     """What all songs together may ask of a service at the same time.
 
@@ -507,8 +511,8 @@ class Handlers:
         try:
             with self.gate.turn() as started:
                 return self._try_clients(provider, url, download, started)
-        except Refused as exc:
-            raise AudioProviderError(f"YT-DLP download error - {url}") from exc
+        except Refused:
+            raise AudioProviderError(f"YT-DLP download error - {url}") from Refused(NOT_ASKED)
 
     def _try_clients(self, provider, url: str, download: bool, started: float) -> dict:
         from spotdl.providers.audio.base import AudioProviderError
