@@ -24,7 +24,7 @@
       <form class="find" id="download-form">
         <input id="query" type="text" placeholder="Paste a Spotify link or type a song name" aria-label="Spotify link or song name" autocomplete="off" spellcheck="false">
         <select id="format" aria-label="Format">
-          <option>mp3</option><option>m4a</option><option>opus</option><option>flac</option><option>ogg</option><option>wav</option>
+          <option value="original">Original quality</option><option>mp3</option><option>m4a</option><option>opus</option><option>flac</option><option>ogg</option><option>wav</option>
         </select>
         <button class="primary" id="download">Download</button>
       </form>
@@ -140,7 +140,7 @@
           <button id="choose-folder">Change…</button>
         </div>
         <div class="setting">
-          <div><label for="quality">Quality</label><small>Ignored for flac and wav. No choice sounds better than the YouTube source.</small></div>
+          <div><label for="quality">Quality</label><small id="quality-note"></small></div>
           <select id="quality" data-setting="quality">
             <option value="128k">Standard (128 kbps)</option>
             <option value="96k">Smaller files (96 kbps)</option>

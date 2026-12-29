@@ -272,7 +272,13 @@ function draw(next) {
 
   for (const id of ["format", "quality", "name", "theme", "scale"]) $(id).value = view[id];
   for (const id of ["lyrics", "overwrite"]) $(id).checked = view[id];
-  $("example").textContent = `Example: ${EXAMPLES[view.name]}.${view.format}`;
+  const original = view.format === "original";
+  $("format").title = original ? "Keeps YouTube's sound as it is, in an m4a file" : "";
+  $("example").textContent = `Example: ${EXAMPLES[view.name]}.${original ? "m4a" : view.format}`;
+  $("quality").disabled = original;
+  $("quality-note").textContent = original
+    ? "Not used while the format is Original quality, which keeps YouTube's sound as it is."
+    : "Ignored for flac and wav. No choice sounds better than the YouTube source.";
 
   $("query").disabled = busy;
   $("format").disabled = busy;

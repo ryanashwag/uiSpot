@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::{Control, CREATE_NO_WINDOW};
 use crate::job::{self, Job};
 use crate::view::{Card, Ui};
-use crate::{data_dir, engine_exe, App};
+use crate::{data_dir, engine_exe, file_type, App};
 
 /// A lookup that has not answered by now is stopped.
 const CHECK_LIMIT: Duration = Duration::from_secs(300);
@@ -83,7 +83,7 @@ impl Where {
     fn now(ui: &Ui) -> Self {
         ui.read(|view| Where {
             folder: view.folder.clone(),
-            format: view.format.clone(),
+            format: file_type(&view.format).into(),
             name: view.name.clone(),
         })
     }

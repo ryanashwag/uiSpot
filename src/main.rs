@@ -27,7 +27,9 @@ use job::{Batch, Job};
 use view::{Fix, Snapshot, Ui, View};
 
 /// The choices offered for each setting; the first is the default.
-const FORMATS: [&str; 6] = ["mp3", "m4a", "opus", "flac", "ogg", "wav"];
+const FORMATS: [&str; 7] = ["mp3", "m4a", "opus", "flac", "ogg", "wav", ORIGINAL];
+/// YouTube's own sound, copied instead of converted. See `file_type`.
+const ORIGINAL: &str = "original";
 /// spotDL bitrates.
 const QUALITIES: [&str; 3] = ["128k", "96k", "auto"];
 /// Presets in engine/engine.py.
@@ -180,7 +182,17 @@ fn one_of(list: &[&'static str], value: Option<&str>) -> &'static str {
     list.iter().copied().find(|item| Some(*item) == value).unwrap_or(list[0])
 }
 
+/// The kind of file a chosen format makes. For the original that is m4a: AAC sound
+/// can be had even when YouTube refuses the usual way in. Opus is missing then,
+/// so an opus file would have to be converted.
+fn file_type(format: &str) -> &str {
+    if format == ORIGINAL { "m4a" } else { format }
+}
+
 fn engine_options(format: &str, quality: &str, name: &str, lyrics: bool, overwrite: bool) -> Vec<String> {
+    // With "auto" the engine copies sound that is already of the wanted kind.
+    let quality = if format == ORIGINAL { "auto" } else { quality };
+    let format = file_type(format);
     let mut options = vec![
         format!("--format={format}"),
         format!("--bitrate={quality}"),
@@ -852,6 +864,7 @@ mod tests {
     fn remembered_choices() {
         assert_eq!(one_of(&FORMATS, None), "mp3");
         assert_eq!(one_of(&FORMATS, Some("flac")), "flac");
+        assert_eq!(one_of(&FORMATS, Some("original")), ORIGINAL);
         assert_eq!(one_of(&FORMATS, Some("exe")), "mp3");
         assert_eq!(one_of(&THEMES, Some("dark")), "dark");
     }
@@ -948,5 +961,10 @@ mod tests {
         );
         let all = engine_options("m4a", "auto", "title", true, true);
         assert_eq!(all[3..], ["--lyrics", "--overwrite"]);
+        // Whatever the quality setting says, the original is not converted.
+        assert_eq!(
+            engine_options(ORIGINAL, "96k", "title", false, false),
+            ["--format=m4a", "--bitrate=auto", "--name=title"]
+        );
     }
 }

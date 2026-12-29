@@ -24,7 +24,8 @@ To move to a newer version, download its installer and run it; your settings and
 - **Fix match:** pick different audio when a song came out wrong
 - **From Spotify:** find the song the Spotify app on your PC is playing, or played last, and download it
 - **Playlists:** save playlists and albums, check them for new songs and sync them
-- Formats: mp3, m4a, opus, flac, ogg and wav
+- **Original quality:** keep YouTube's sound exactly as it is, in an m4a file, instead of converting it
+- Or convert to mp3, m4a, opus, flac, ogg or wav
 - Choose the save folder, quality and file name style, and add lyrics
 - Light and dark mode, or match Windows
 - Interface size from 100% to 200%
