@@ -75,6 +75,9 @@ foreach ($private in $env:USERPROFILE, $root) {
 }
 Copy-Item (Join-Path $root 'target\release\uispot.exe') (Join-Path $app 'uiSpot.exe') -Force
 
+# Credits and license texts, installed with the app.
+& $python (Join-Path $root 'scripts\notices.py'); Assert-Ok 'notices'
+
 # Installer
 $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") |
     Where-Object { Test-Path $_ } | Select-Object -First 1

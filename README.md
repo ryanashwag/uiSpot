@@ -1,0 +1,106 @@
+# uiSpot
+
+A small Windows app for [spotDL](https://github.com/spotdl/spotify-downloader). Paste a Spotify link or type a song name, press **Download**, and the songs are saved to your music folder with their tags and cover art.
+
+The installer carries everything the app needs (spotDL, Python, FFmpeg and Deno), so there is nothing else to set up.
+
+## Download
+
+Get **uiSpot-Setup.exe** from the [latest release](https://github.com/ryanashwag/uiSpot/releases/latest) and run it. It needs 64-bit Windows 10 or 11, and installs for your user only, without an administrator prompt.
+
+The installer is not code-signed, so Windows SmartScreen may warn you. Choose **More info**, then **Run anyway**. Each release lists the installer's SHA-256 if you want to check the file.
+
+To move to a newer version, download its installer and run it.
+
+## Features
+
+- Download a single song, an album or a playlist, with progress for each song
+- Cancel a download, or retry the songs that failed
+- **Fix match:** pick different audio when a song came out wrong
+- **Playlists:** save playlists and albums, check them for new songs and sync them
+- Formats: mp3, m4a, opus, flac, ogg and wav
+- Choose the save folder, quality and file name style, and add lyrics
+- Interface size from 100% to 200%
+
+## How it gets the music
+
+Song details come from Spotify, but the audio comes from YouTube, as it does in spotDL. That means:
+
+- A match can occasionally be the wrong version of a song.
+- A higher quality setting cannot sound better than the YouTube source.
+- YouTube sometimes refuses downloads for a while. Trying again later usually helps.
+
+No Spotify account is needed. Playlists must be public.
+
+Only download music you have the right to download. You are responsible for following the law where you live and the terms of the services involved.
+
+## Building
+
+To build the installer yourself, you need:
+
+- Windows 10 or 11, 64-bit
+- [Rust](https://rustup.rs) with the MSVC toolchain
+- [Python](https://www.python.org) on your `PATH` (built with 3.13)
+- [Inno Setup 6](https://jrsoftware.org/isinfo.php)
+
+Then run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+```
+
+The script creates a Python environment, downloads FFmpeg and Deno and checks their checksums, packages the download engine, builds the app and writes `dist\uiSpot-Setup.exe`. The first run takes a while.
+
+## Updating your own build
+
+In a build you made yourself, the **Update** button installs a newer build from a folder on your computer. Close the app, then add the folder to `%APPDATA%\uiSpot\settings.json` (start the app once if the file does not exist yet, and change any setting):
+
+```json
+{
+  "update_from": "C:\\path\\to\\uiSpot\\dist"
+}
+```
+
+Keep the other entries already in the file. After that, run the build script and click **Update**.
+
+## Layout
+
+| Folder | Contents |
+| --- | --- |
+| `src/` | The app, in Rust |
+| `ui/` | The screens, in [Slint](https://slint.dev) |
+| `engine/` | The Python program that drives spotDL |
+| `installer/` | The Inno Setup script |
+| `scripts/` | The build script |
+
+## Credits
+
+uiSpot exists thanks to:
+
+| Project | What it does here |
+| --- | --- |
+| [spotDL](https://github.com/spotdl/spotify-downloader) | Finds and downloads the songs |
+| [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [yt-dlp-ejs](https://github.com/yt-dlp/ejs) | Fetch the audio from YouTube |
+| [FFmpeg](https://ffmpeg.org), built by [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) | Converts the audio |
+| [Deno](https://deno.com) | Runs the JavaScript that YouTube downloads need |
+| [SpotAPI](https://pypi.org/project/spotapi/), [SpotipyFree](https://pypi.org/project/spotipyFree/) and [Spotipy](https://github.com/spotipy-dev/spotipy) | Read song details from Spotify |
+| [ytmusicapi](https://github.com/sigma67/ytmusicapi) and [soundcloud.py](https://pypi.org/project/soundcloud-v2/) | Search for audio |
+| [syncedlyrics](https://github.com/moehmeni/syncedlyrics) | Lyrics |
+| [Mutagen](https://github.com/quodlibet/mutagen) | Song tags |
+| [Python](https://www.python.org) and [PyInstaller](https://pyinstaller.org) | Run and package the download engine |
+| [Rust](https://www.rust-lang.org) | The app's language |
+| [Slint](https://slint.dev) | The user interface |
+| [rfd](https://github.com/PolyMeilex/rfd), [Serde](https://serde.rs), [image](https://github.com/image-rs/image), [dirs](https://github.com/dirs-dev/dirs-rs) and [winresource](https://github.com/BenjaminRi/winresource) | App libraries |
+| [Inno Setup](https://jrsoftware.org/isinfo.php) | The installer |
+
+Every package and library, with its version, license and source, is listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+
+[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)
+
+## License
+
+uiSpot's own code is under the [MIT License](LICENSE).
+
+A built installer also contains other people's software under their own licenses. The download engine inside it, and FFmpeg, are under the GPL, version 3. The license texts are installed in the `licenses` folder, and [THIRD_PARTY.md](THIRD_PARTY.md) links to each project's source. If you share a build, follow those licenses too.
+
+uiSpot is not affiliated with Spotify, YouTube or the spotDL project.

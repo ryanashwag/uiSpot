@@ -473,7 +473,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(from) = load_settings().update_from else {
                 ui.set_status("Update failed".into());
                 ui.set_detail(
-                    r#"No update folder set. Add "update_from" to %APPDATA%\uiSpot\settings.json."#.into(),
+                    "Get new versions from github.com/ryanashwag/uiSpot/releases".into(),
                 );
                 return;
             };
