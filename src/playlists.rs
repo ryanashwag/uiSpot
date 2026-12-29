@@ -14,10 +14,12 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
+use crate::engine::{Control, CREATE_NO_WINDOW};
 use crate::job::{self, Job};
-use crate::{app_dir, pick, App, AppWindow, PlaylistCard, PlaylistStore, FORMATS, NAMES};
+use crate::{
+    data_dir, engine_exe, pick, App, AppWindow, PlaylistCard, PlaylistStore, FORMATS, NAMES,
+};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Twice the size a cover is drawn at, for high-DPI screens.
 const THUMB: u32 = 320;
 /// A lookup that has not answered by now is stopped.
@@ -96,8 +98,8 @@ struct State {
     synced: Vec<String>,
     /// Decoded covers, so redrawing the grid does not read every file again.
     pictures: HashMap<PathBuf, SharedPixelBuffer<Rgba8Pixel>>,
-    pid: Option<u32>,
-    closing: bool,
+    /// The lookup that is running; cancelled when the app closes.
+    control: Control,
 }
 
 pub struct Checker(Arc<Mutex<State>>);
@@ -105,19 +107,8 @@ pub struct Checker(Arc<Mutex<State>>);
 impl Checker {
     /// On closing: stop a lookup that is still running.
     pub fn shut_down(&self) {
-        let mut state = self.0.lock().unwrap();
-        state.closing = true;
-        if let Some(pid) = state.pid {
-            kill(pid);
-        }
+        self.0.lock().unwrap().control.cancel();
     }
-}
-
-fn kill(pid: u32) {
-    let _ = Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &pid.to_string()])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
 }
 
 /// The link without tracking and language parts, or None if it is not a list.
@@ -145,10 +136,6 @@ fn clean_link(text: &str) -> Option<String> {
         }
         _ => None,
     }
-}
-
-fn data_dir() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("uiSpot"))
 }
 
 /// A missing file is an empty list; a damaged one is set aside, not overwritten.
@@ -185,9 +172,20 @@ fn save(ui: &AppWindow, library: &Library) {
     }
 }
 
+/// Where the app keeps its own copies of list pictures.
+fn covers_dir() -> Option<PathBuf> {
+    Some(data_dir()?.join("playlist-covers"))
+}
+
+/// True if `cover` is a file directly in `dir`. The path comes from the saved
+/// list, so nothing else may be deleted on its say-so.
+fn is_own_cover(cover: &Path, dir: &Path) -> bool {
+    cover.file_name().is_some() && cover.parent() == Some(dir)
+}
+
 /// Copies a cover out of the temp folder.
 fn keep_cover(url: &str, from: &Path) -> Option<PathBuf> {
-    let dir = data_dir()?.join("playlist-covers");
+    let dir = covers_dir()?;
     let mut hasher = DefaultHasher::new();
     url.hash(&mut hasher);
     let to = dir.join(format!("{:016x}.{}", hasher.finish(), from.extension()?.to_str()?));
@@ -259,7 +257,7 @@ fn show(ui: &AppWindow, state: &mut State) {
 
 /// Asks the engine what is in a list. Always returns within CHECK_LIMIT.
 fn look_up(url: &str, place: &Where, state: &Mutex<State>) -> Result<Found, String> {
-    let mut command = Command::new(app_dir().join("engine").join("engine.exe"));
+    let mut command = Command::new(engine_exe());
     command
         .arg("--list-only")
         .arg(format!("--query={url}"))
@@ -275,12 +273,10 @@ fn look_up(url: &str, place: &Where, state: &Mutex<State>) -> Result<Found, Stri
         .creation_flags(CREATE_NO_WINDOW);
     let mut child: Child = {
         let mut state = state.lock().unwrap();
-        if state.closing {
+        if state.control.cancelled() {
             return Err("Closing".into());
         }
-        let child = command.spawn().map_err(|e| format!("Could not start the engine: {e}"))?;
-        state.pid = Some(child.id());
-        child
+        state.control.spawn(&mut command).map_err(|e| format!("Could not start the engine: {e}"))?
     };
 
     let mut stdout = child.stdout.take().expect("stdout is piped");
@@ -296,14 +292,14 @@ fn look_up(url: &str, place: &Where, state: &Mutex<State>) -> Result<Found, Stri
             Ok(None) if started.elapsed() < CHECK_LIMIT => thread::sleep(Duration::from_millis(100)),
             Ok(None) => {
                 timed_out = true;
-                kill(child.id());
+                state.lock().unwrap().control.kill();
                 let _ = child.wait();
                 break;
             }
             _ => break,
         }
     }
-    state.lock().unwrap().pid = None;
+    state.lock().unwrap().control.ended();
     if timed_out {
         return Err("The check took too long".into());
     }
@@ -347,7 +343,7 @@ fn apply(library: &mut Library, url: &str, found: &Found, key: &str) {
 /// Starts checking the next queued list, if none is being checked.
 fn next_check(ui: &AppWindow, state: &Arc<Mutex<State>>) {
     let mut locked = state.lock().unwrap();
-    if locked.checking.is_none() && !locked.closing {
+    if locked.checking.is_none() && !locked.control.cancelled() {
         if let Some(url) = locked.queue.pop_front() {
             locked.checking = Some(url.clone());
             locked.errors.remove(&url);
@@ -399,7 +395,12 @@ fn sync(ui: &AppWindow, app: &App, state: &Mutex<State>, urls: Vec<String>) {
     // A short link is only known to be a list once a check has resolved it.
     let mut urls = urls;
     urls.retain(|url| !url.starts_with("https://spotify.link/"));
-    if ui.get_busy() || urls.is_empty() {
+    if ui.get_busy() {
+        return;
+    }
+    if urls.is_empty() {
+        let message = "Press Check all first, so that the short link can be looked up.";
+        ui.global::<PlaylistStore>().set_message(message.into());
         return;
     }
     state.lock().unwrap().synced = urls.clone();
@@ -464,8 +465,10 @@ pub fn setup(ui: &AppWindow, app: Rc<App>) -> Checker {
             let list = &mut state.library.playlists;
             let Some(i) = list.iter().position(|p| p.url == url.as_str()) else { return };
             // Only the app's own picture; downloaded songs stay.
-            if let Some(cover) = list.remove(i).cover {
-                let _ = std::fs::remove_file(cover);
+            if let (Some(cover), Some(dir)) = (list.remove(i).cover, covers_dir()) {
+                if is_own_cover(&cover, &dir) {
+                    let _ = std::fs::remove_file(cover);
+                }
             }
             save(&ui, &state.library);
             show(&ui, &mut state);
@@ -502,11 +505,14 @@ pub fn setup(ui: &AppWindow, app: Rc<App>) -> Checker {
             let Some(ui) = weak.upgrade() else { return };
             let synced = {
                 let mut state = state.lock().unwrap();
+                let State { synced, library, .. } = &mut *state;
+                // A list may have been removed while it was being synced.
+                synced.retain(|url| library.playlists.iter().any(|p| p.url == *url));
                 // Kept while songs can still be retried, to recount after that too.
                 if ui.get_has_retryable() {
-                    state.synced.clone()
+                    synced.clone()
                 } else {
-                    std::mem::take(&mut state.synced)
+                    std::mem::take(synced)
                 }
             };
             if !synced.is_empty() {
@@ -532,6 +538,18 @@ mod tests {
         assert_eq!(clean_link("https://open.spotify.com/track/0JOk"), None);
         assert_eq!(clean_link("https://evil.example/playlist/37i9"), None);
         assert_eq!(clean_link("Kevin MacLeod"), None);
+    }
+
+    #[test]
+    fn only_own_covers_are_deleted() {
+        let dir = Path::new(r"C:\data\playlist-covers");
+        assert!(is_own_cover(&dir.join("1.jpg"), dir));
+        for other in [r"C:\data\settings.json", r"C:\Music\a.mp3", "1.jpg"] {
+            assert!(!is_own_cover(Path::new(other), dir), "{other}");
+        }
+        assert!(!is_own_cover(&dir.join(".."), dir));
+        assert!(!is_own_cover(&dir.join("..").join("settings.json"), dir));
+        assert!(!is_own_cover(dir, dir));
     }
 
     #[test]

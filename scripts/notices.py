@@ -18,6 +18,87 @@ OUT = ROOT / "dist" / "uiSpot" / "licenses"
 LICENSE_NAME = re.compile(r"(licen[sc]e|copying|notice|authors)", re.I)
 
 
+GITHUB = "https://github.com/"
+# Xiph's own mirrors.
+XIPH = GITHUB + "xiph/"
+FREEDESKTOP = "https://gitlab.freedesktop.org/"
+SOURCEFORGE = "https://sourceforge.net/projects/"
+WEBM = "https://chromium.googlesource.com/webm/"
+
+# The libraries built into the static FFmpeg, by the name its README.txt gives
+# them: (license, source). In a link, {commit} and {release} are filled in from
+# the version the README states.
+FFMPEG_VERSIONED = {
+    "amf-headers": ("MIT", GITHUB + "GPUOpen-LibrariesAndSDKs/AMF/tree/v{release}"),
+    "aom": ("BSD-2-Clause", "https://aomedia.googlesource.com/aom/+/{commit}"),
+    "avisynth+": ("GPL-2.0-or-later", GITHUB + "AviSynth/AviSynthPlus/tree/{commit}"),
+    "cairo": ("LGPL-2.1 or MPL-1.1", FREEDESKTOP + "cairo/cairo/-/tree/{commit}"),
+    "curl": ("curl", GITHUB + "curl/curl/tree/{commit}"),
+    "ffnvcodec": ("MIT", GITHUB + "FFmpeg/nv-codec-headers/tree/{commit}"),
+    "freetype": ("FTL or GPL-2.0", FREEDESKTOP + "freetype/freetype/-/tree/{commit}"),
+    "fribidi": ("LGPL-2.1-or-later", GITHUB + "fribidi/fribidi/tree/{release}"),
+    "game-music-emu": ("LGPL-2.1-or-later", GITHUB + "libgme/game-music-emu/tree/{commit}"),
+    "gsm": ("TU-Berlin", "https://www.quut.com/gsm/"),
+    "harfbuzz": ("MIT", GITHUB + "harfbuzz/harfbuzz/tree/{commit}"),
+    "lame": ("LGPL-2.0-or-later", SOURCEFORGE + "lame/files/lame/"),
+    "libass": ("ISC", GITHUB + "libass/libass/tree/{commit}"),
+    "libssh": ("LGPL-2.1", "https://git.libssh.org/projects/libssh.git/tag/?h=libssh-{release}"),
+    "libvo-amrwbenc": ("Apache-2.0", GITHUB + "mstorsjo/vo-amrwbenc/tree/{commit}"),
+    "libvpl": ("MIT", GITHUB + "intel/libvpl/tree/{commit}"),
+    "libwebp": ("BSD-3-Clause", WEBM + "libwebp/+/{commit}"),
+    "openal-soft": ("LGPL-2.0-or-later", GITHUB + "kcat/openal-soft/tree/{commit}"),
+    "opencore-amr": ("Apache-2.0", SOURCEFORGE + "opencore-amr/files/opencore-amr/"),
+    "openjpeg2": ("BSD-2-Clause", GITHUB + "uclouvain/openjpeg/tree/v{release}"),
+    "openmpt": ("BSD-3-Clause", GITHUB + "OpenMPT/openmpt/tree/{commit}"),
+    "opus": ("BSD-3-Clause", XIPH + "opus/tree/{commit}"),
+    "rubberband": ("GPL-2.0-or-later", GITHUB + "breakfastquay/rubberband/tree/{commit}"),
+    "SDL": ("Zlib", GITHUB + "libsdl-org/SDL/tree/{commit}"),
+    "speex": ("BSD-3-Clause", XIPH + "speex/tree/{commit}"),
+    "srt": ("MPL-2.0", GITHUB + "Haivision/srt/tree/{commit}"),
+    "theora": ("BSD-3-Clause", XIPH + "theora/tree/{commit}"),
+    "vaapi": ("MIT", GITHUB + "intel/libva/tree/{commit}"),
+    "vapoursynth": ("LGPL-2.1-or-later", GITHUB + "vapoursynth/vapoursynth/tree/{commit}"),
+    "vidstab": ("GPL-2.0-or-later", GITHUB + "georgmartius/vid.stab/tree/{commit}"),
+    "vmaf": ("BSD-2-Clause-Patent", GITHUB + "Netflix/vmaf/tree/{commit}"),
+    "vorbis": ("BSD-3-Clause", XIPH + "vorbis/tree/{commit}"),
+    "vpx": ("BSD-3-Clause", WEBM + "libvpx/+/{commit}"),
+    # Its version counts revisions and names no commit.
+    "x264": ("GPL-2.0-or-later", "https://code.videolan.org/videolan/x264"),
+    # The commit its version names was not found on any public server.
+    "x265": ("GPL-2.0-or-later", "https://bitbucket.org/multicoreware/x265_git"),
+    "xvidcore": ("GPL-2.0-or-later", "https://labs.xvid.com/source/"),
+    "zeromq": ("MPL-2.0", GITHUB + "zeromq/libzmq/tree/v{release}"),
+    "zimg": ("WTFPL", GITHUB + "sekrit-twc/zimg/tree/{commit}"),
+}
+# Built in, but with no version in the README.
+FFMPEG_UNVERSIONED = {
+    "bzlib": ("bzip2-1.0.6", "https://sourceware.org/bzip2/"),
+    "gmp": ("LGPL-3.0 or GPL-2.0", "https://gmplib.org/"),
+    "gnutls": ("LGPL-2.1-or-later", "https://gitlab.com/gnutls/gnutls"),
+    "iconv": ("LGPL-2.1-or-later", "https://www.gnu.org/software/libiconv/"),
+    "libfontconfig": ("MIT", FREEDESKTOP + "fontconfig/fontconfig"),
+    "libxml2": ("MIT", "https://gitlab.gnome.org/GNOME/libxml2"),
+    "lzma": ("0BSD", GITHUB + "tukaani-project/xz"),
+    "zlib": ("Zlib", GITHUB + "madler/zlib"),
+}
+# Other names the README's list of libraries uses for those above.
+FFMPEG_ALIASES = {
+    "amf": "amf-headers", "avisynth": "avisynth+", "cuda": "ffnvcodec", "cuda_llvm": "ffnvcodec",
+    "cuvid": "ffnvcodec", "nvdec": "ffnvcodec", "nvenc": "ffnvcodec", "libaom": "aom",
+    "libcurl": "curl", "libfreetype": "freetype", "libfribidi": "fribidi",
+    "libgme": "game-music-emu", "libgsm": "gsm", "libharfbuzz": "harfbuzz", "libmfx": "libvpl",
+    "libmp3lame": "lame", "libopencore_amrnb": "opencore-amr", "libopencore_amrwb": "opencore-amr",
+    "libopenjpeg": "openjpeg2", "libopenmpt": "openmpt", "libopus": "opus",
+    "librubberband": "rubberband", "libspeex": "speex", "libsrt": "srt", "libtheora": "theora",
+    "libvidstab": "vidstab", "libvmaf": "vmaf", "libvo_amrwbenc": "libvo-amrwbenc",
+    "libvorbis": "vorbis", "libvpx": "vpx", "libwebp": "libwebp", "libx264": "x264",
+    "libx265": "x265", "libxvid": "xvidcore", "libzimg": "zimg", "libzmq": "zeromq",
+    "openal": "openal-soft", "sdl2": "SDL",
+}
+# Parts of Windows.
+FFMPEG_SYSTEM = {"mediafoundation", "d3d11va", "d3d12va", "dxva2"}
+
+
 def cell(text):
     return " ".join(str(text).split()).replace("|", "/")
 
@@ -67,8 +148,49 @@ def python():
     return rows
 
 
+def ffmpeg_libraries(readme):
+    """Credit rows for what is built into FFmpeg. Stops if one is not known."""
+    lines = readme.splitlines()
+
+    def section(title):
+        start = next(i for i, line in enumerate(lines) if line.strip() == title) + 1
+        while not lines[start].strip():
+            start += 1
+        end = start
+        while end < len(lines) and lines[end].strip():
+            end += 1
+        return lines[start:end]
+
+    versions = dict(line.split(maxsplit=1) for line in
+                    section("release-essentials external libraries' versions:"))
+    named = [name for title in ("External libraries:",
+                                "External libraries providing hardware acceleration:")
+             for line in section(title) for name in line.split()]
+
+    known = FFMPEG_VERSIONED.keys() | FFMPEG_UNVERSIONED.keys()
+    missing = [n for n in versions if n not in FFMPEG_VERSIONED]
+    missing += [n for n in named
+                if n not in FFMPEG_SYSTEM and FFMPEG_ALIASES.get(n, n) not in known]
+    if missing:
+        sys.exit(f"Add a source link to scripts/notices.py for: {', '.join(missing)}")
+
+    rows = []
+    for name, version in versions.items():
+        license_name, link = FFMPEG_VERSIONED[name]
+        version = version.strip()
+        commit = re.search(r"-g([0-9a-f]{7,})$", version)
+        link = link.format(commit=commit[1] if commit else version,
+                           release=re.sub(r"-\d+$", "", version))
+        rows.append((name, version, license_name, link))
+    for name in sorted({FFMPEG_ALIASES.get(n, n) for n in named} & FFMPEG_UNVERSIONED.keys()):
+        license_name, link = FFMPEG_UNVERSIONED[name]
+        rows.append((name, "not stated", license_name, link))
+    return sorted(rows, key=lambda row: row[0].lower())
+
+
 def tools():
-    """The programs shipped beside the app. Returns their credit rows."""
+    """The programs shipped beside the app. Returns their credit rows, and those
+    of the libraries inside FFmpeg."""
     with zipfile.ZipFile(ROOT / "vendor" / "ffmpeg.zip") as archive:
         texts = {pathlib.PurePosixPath(n).name: archive.read(n)
                  for n in archive.namelist() if n.endswith(("/LICENSE", "/README.txt"))}
@@ -86,12 +208,13 @@ def tools():
 
     save("python-runtime", "LICENSE.txt", (pathlib.Path(sys.base_prefix) / "LICENSE.txt").read_bytes())
     python_version = "%d.%d.%d" % sys.version_info[:3]
-    return [
+    programs = [
         ("FFmpeg (gyan.dev essentials build)", ffmpeg, "GPL-3.0", ffmpeg_source),
         ("Deno", deno, "MIT", f"https://github.com/denoland/deno/tree/v{deno}"),
         ("Python", python_version, "PSF-2.0", f"https://www.python.org/downloads/release/python-{python_version.replace('.', '')}/"),
         ("Inno Setup (installer)", "6", "Inno Setup License", "https://github.com/jrsoftware/issrc"),
     ]
+    return programs, ffmpeg_libraries(readme)
 
 
 def table(rows):
@@ -103,7 +226,7 @@ def table(rows):
 def main():
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
-    programs, packages, crates = tools(), python(), rust()
+    (programs, libraries), packages, crates = tools(), python(), rust()
     text = f"""# Third-party projects
 
 uiSpot is built from the work of these projects. Thank you to everyone who makes them.
@@ -116,16 +239,27 @@ texts are in the `licenses` folder next to `uiSpot.exe`.
 - uiSpot's own code is under the MIT License.
 - The download engine combines that code with GPL-licensed Python libraries, so
   the built engine as a whole is distributed under the GPL, version 3.
-- FFmpeg is a separate program under the GPL, version 3. The libraries built into
-  it are listed in `licenses/ffmpeg/README.txt`, and the build comes from
+- FFmpeg is a separate program under the GPL, version 3. It is built with the
+  libraries listed under "Libraries inside FFmpeg", some of them GPL. The build,
+  and its `README.txt` in `licenses/ffmpeg`, come from
   <https://www.gyan.dev/ffmpeg/builds/>.
 - uiSpot uses Slint under the GPL, version 3, so the built app is distributed
   under that license too.
-- The source of each component, at the version shipped, is linked below.
+- The source of each component is linked below, at the version shipped where one
+  is known. Where a library's version is not stated, and for x264 and x265, whose
+  exact commit is not available, the link is to the project. These are the projects' own
+  servers, not copies kept with uiSpot.
 
 ## Programs
 
 {table(programs)}
+
+## Libraries inside FFmpeg
+
+As named by the build. Their own dependencies, which it does not name, are not
+listed.
+
+{table(libraries)}
 
 ## Python packages (download engine)
 
@@ -138,7 +272,9 @@ texts are in the `licenses` folder next to `uiSpot.exe`.
     (ROOT / "THIRD_PARTY.md").write_text(text, encoding="utf-8", newline="\n")
     shutil.copy(ROOT / "THIRD_PARTY.md", OUT / "THIRD_PARTY.md")
     shutil.copy(ROOT / "LICENSE", OUT / "uiSpot-LICENSE.txt")
-    print(f"Credited {len(programs)} programs, {len(packages)} Python packages, {len(crates)} crates")
+    print(f"Credited {len(programs)} programs, {len(libraries)} FFmpeg libraries, "
+          f"{len(packages)} Python packages, {len(crates)} crates")
 
 
-main()
+if __name__ == "__main__":
+    main()

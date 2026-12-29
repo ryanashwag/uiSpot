@@ -65,14 +65,15 @@ pub fn clean_link(link: &str) -> Result<String, &'static str> {
     }
 }
 
-/// Opens a link in the default browser, without a shell.
+/// Opens a song's link in the default browser.
 pub fn open_link(link: &str) -> Result<(), &'static str> {
-    let link = clean_link(link)?;
-    Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", &link])
-        .spawn()
-        .map(drop)
-        .map_err(|_| "Could not open the browser.")
+    open_url(&clean_link(link)?).map_err(|_| "Could not open the browser.")
+}
+
+/// Opens a web address in the default browser, without a shell. Only for
+/// addresses that are known to be safe.
+pub fn open_url(url: &str) -> std::io::Result<()> {
+    Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn().map(drop)
 }
 
 fn length(seconds: u32) -> String {
@@ -192,12 +193,10 @@ fn run(
         .creation_flags(CREATE_NO_WINDOW);
     let mut child = {
         let mut control = control.lock().unwrap();
-        if control.cancelled {
+        if control.cancelled() {
             return Ok(());
         }
-        let child = command.spawn().map_err(|e| format!("Could not start the search: {e}"))?;
-        control.pid = Some(child.id());
-        child
+        control.spawn(&mut command).map_err(|e| format!("Could not start the search: {e}"))?
     };
 
     let (done, waiting) = mpsc::channel::<()>();
@@ -243,10 +242,9 @@ fn run(
         }
     }
 
-    // The engine has closed its output; forget its id before it can be reused.
-    control.lock().unwrap().pid = None;
     drop(done);
     let _ = child.wait();
+    control.lock().unwrap().ended();
     if watchdog.join().unwrap_or(false) {
         return answer.unwrap_or_else(|| Err("The search took too long. Press Back and try again.".into()));
     }

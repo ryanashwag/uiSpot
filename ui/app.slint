@@ -201,6 +201,10 @@ export component AppWindow inherits Window {
     in-out property <bool> lyrics;
     in-out property <bool> overwrite;
     in property <string> settings-error;
+    // True in a build of one's own that installs from a local folder.
+    in property <bool> local-updates;
+    // A newer local build was found and can be installed.
+    in property <bool> update-ready;
 
     in-out property <bool> show-fix;
     in property <string> fix-title;
@@ -228,6 +232,7 @@ export component AppWindow inherits Window {
     callback choose-folder();
     callback open-folder();
     callback update();
+    callback install-update();
     callback fix(string);
     callback fix-back();
     callback fix-listen(string);
@@ -247,6 +252,7 @@ export component AppWindow inherits Window {
     changed busy => { if (!root.busy) { PlaylistStore.job-ended(); } }
     // What had the keyboard is gone; keep Escape and Tab working.
     changed show-fix => { keys.focus(); }
+    changed show-settings => { if (!root.show-settings && root.show-fix) { keys.focus(); } }
     changed on-playlists => { if (!root.on-playlists && !root.show-settings) { keys.focus(); } }
 
     init => {
@@ -299,7 +305,8 @@ export component AppWindow inherits Window {
                     }
                 }
                 AppButton {
-                    text: "Update";
+                    // Without a local folder it opens the download page.
+                    text: root.local-updates ? "Update" : "Get updates";
                     enabled: !root.busy;
                     // The result is reported on the Home screen.
                     clicked => { root.show-settings = false; PlaylistStore.shown = false; root.fix-back(); root.update(); }
@@ -393,6 +400,11 @@ export component AppWindow inherits Window {
                                 text: "Cancel";
                                 enabled: !root.cancelling && root.on-list;
                                 clicked => { root.cancel(); }
+                            }
+                            if !root.busy && root.update-ready: AppButton {
+                                text: "Install update";
+                                enabled: root.on-list;
+                                clicked => { root.install-update(); }
                             }
                             if !root.busy && root.has-retryable: AppButton {
                                 text: "Retry failed";

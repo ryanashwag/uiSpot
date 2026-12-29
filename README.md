@@ -8,9 +8,14 @@ The installer carries everything the app needs (spotDL, Python, FFmpeg and Deno)
 
 Get **uiSpot-Setup.exe** from the [latest release](https://github.com/ryanashwag/uiSpot/releases/latest) and run it. It needs 64-bit Windows 10 or 11, and installs for your user only, without an administrator prompt.
 
-The installer is not code-signed, so Windows SmartScreen may warn you. Choose **More info**, then **Run anyway**. Each release lists the installer's SHA-256 if you want to check the file.
+The installer is not code-signed, so your browser or Windows may warn you:
 
-To move to a newer version, download its installer and run it.
+- **Edge** may say "uiSpot-Setup.exe isn't commonly downloaded". Point at the download, choose **...**, then **Keep**. In the box that follows, open the arrow beside **Delete** and choose **Keep anyway**.
+- **Windows SmartScreen** may stop the installer when you run it. Choose **More info**, then **Run anyway**.
+
+Each release lists the installer's SHA-256 if you want to check the file.
+
+To move to a newer version, download its installer and run it; your settings and playlists are kept. **Get updates** in the app opens the download page.
 
 ## Features
 
@@ -21,6 +26,8 @@ To move to a newer version, download its installer and run it.
 - Formats: mp3, m4a, opus, flac, ogg and wav
 - Choose the save folder, quality and file name style, and add lyrics
 - Interface size from 100% to 200%
+
+WAV files saved by 0.1.0 can't be identified reliably. Downloading or fixing one of those songs again saves a second file, such as `Song (2).wav`, and keeps the old one.
 
 ## How it gets the music
 
@@ -53,7 +60,7 @@ The script creates a Python environment, downloads FFmpeg and Deno and checks th
 
 ## Updating your own build
 
-In a build you made yourself, the **Update** button installs a newer build from a folder on your computer. Close the app, then add the folder to `%APPDATA%\uiSpot\settings.json` (start the app once if the file does not exist yet, and change any setting):
+A build you made yourself can install newer builds from a folder on your computer. Close the app, then add the folder to `%APPDATA%\uiSpot\settings.json` (start the app once if the file does not exist yet, and change any setting):
 
 ```json
 {
@@ -61,7 +68,7 @@ In a build you made yourself, the **Update** button installs a newer build from 
 }
 ```
 
-Keep the other entries already in the file. After that, run the build script and click **Update**.
+Keep the other entries already in the file, and write each backslash twice. Use a full path on this computer; network folders are refused. The **Get updates** button now reads **Update**: run the build script, click it, then click **Install update**. The app runs the installer only if it matches the checksum in `latest.json`, and offers it again if the build has changed in between. Anyone who can write to that folder can still replace both files, so keep it one that only you can change.
 
 ## Layout
 

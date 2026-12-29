@@ -1,7 +1,7 @@
 //! The download list and what the engine's events do to it. No UI or processes here.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -67,6 +67,8 @@ pub struct Song {
     pub state: State,
     /// The file this song was last saved as.
     pub file: Option<PathBuf>,
+    /// The save folder chosen when `file` was written.
+    pub saved_in: PathBuf,
     /// The audio link the user picked, so a retry uses it again.
     pub source: Option<String>,
 }
@@ -143,6 +145,8 @@ pub struct Job {
     pub songs: Vec<Song>,
     /// A playlist sync: never replace files, on the first run or any retry.
     pub add_only: bool,
+    /// The save folder of the current run.
+    pub folder: PathBuf,
     index: HashMap<String, usize>,
     /// The songs the current run is responsible for.
     run: Vec<usize>,
@@ -185,8 +189,8 @@ impl Job {
     }
 
     /// The engine runs for these rows: songs with a picked link go one at a
-    /// time, the rest together.
-    pub fn plan(&self, rows: &[usize]) -> Vec<Batch> {
+    /// time, the rest together. `folder` is the save folder they will run with.
+    pub fn plan(&self, rows: &[usize], folder: &Path) -> Vec<Batch> {
         let mut plain = Vec::new();
         let mut fixes = Vec::new();
         for song in rows.iter().map(|&i| &self.songs[i]) {
@@ -195,7 +199,8 @@ impl Job {
                 continue;
             };
             let mut extra = vec!["--fix".to_string()];
-            if let Some(file) = &song.file {
+            // A file saved to another folder stays where it is.
+            if let Some(file) = song.file.as_ref().filter(|_| song.saved_in == folder) {
                 extra.push(format!("--replace={}", file.display()));
             }
             fixes.push(Batch { queries: vec![format!("{link}|{}", song.id)], extra });
@@ -216,12 +221,46 @@ impl Job {
             .collect()
     }
 
+    /// Removes the rows of lookups that failed before and have worked now: the
+    /// engine lists their songs under their own links instead. `queries` is what
+    /// the engine was asked for. Returns the rows removed, last first.
+    pub fn remove_resolved(&mut self, queries: &[String], listed: &[SongInfo]) -> Vec<usize> {
+        let listed: HashSet<&str> = listed.iter().map(|s| s.id.as_str()).collect();
+        let mut gone: Vec<usize> = queries
+            .iter()
+            .filter(|query| !listed.contains(query.as_str()))
+            .filter_map(|query| self.position(query))
+            // Only a failed lookup has no artists.
+            .filter(|&i| self.songs[i].artists.is_empty())
+            .collect();
+        if gone.is_empty() {
+            return gone;
+        }
+        gone.sort_unstable_by(|a, b| b.cmp(a));
+        for &i in &gone {
+            self.songs.remove(i);
+            self.run.retain(|&row| row != i);
+            self.run.iter_mut().filter(|row| **row > i).for_each(|row| *row -= 1);
+        }
+        self.index = self.songs.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+        gone
+    }
+
     /// Adds the engine's song list, updating rows already shown. Returns the rows touched.
     pub fn add_songs(&mut self, infos: Vec<SongInfo>) -> Vec<usize> {
         let mut rows = Vec::with_capacity(infos.len());
         for info in infos {
             let i = match self.position(&info.id) {
-                Some(i) => i,
+                Some(i) => {
+                    // A retried playlist can list songs that are shown already.
+                    if !self.run.contains(&i) {
+                        self.run.push(i);
+                        if self.songs[i].state.retryable() {
+                            self.songs[i].state = State::Waiting;
+                        }
+                    }
+                    i
+                }
                 None => {
                     let i = self.songs.len();
                     self.index.insert(info.id.clone(), i);
@@ -232,6 +271,7 @@ impl Job {
                         artists: String::new(),
                         state: State::Waiting,
                         file: None,
+                        saved_in: PathBuf::new(),
                         source: None,
                     });
                     i
@@ -271,6 +311,7 @@ impl Job {
         let i = self.position(id)?;
         if let Some(path) = path.filter(|p| ok && !p.as_os_str().is_empty()) {
             self.songs[i].file = Some(path);
+            self.songs[i].saved_in = self.folder.clone();
         }
         self.songs[i].state = match (ok, skipped) {
             (true, false) => State::Saved,
@@ -436,6 +477,8 @@ mod tests {
         let id = "https://open.spotify.com/track/abc";
         let mut job = Job::default();
         job.add_songs(vec![info(id), info("b")]);
+        job.folder = "C:/m".into();
+        let folder = Path::new("C:/m");
         assert_eq!(job.start_fix(id, "L".into()), None, "still waiting");
         job.result(id, true, false, String::new(), Some("C:/m/a.mp3".into()));
         job.result("b", false, false, "no".into(), None);
@@ -446,15 +489,42 @@ mod tests {
             queries: vec![format!("L|{id}")],
             extra: vec!["--fix".into(), "--replace=C:/m/a.mp3".into()],
         };
-        assert_eq!(job.plan(&[0]), [fix]);
+        assert_eq!(job.plan(&[0], folder), [fix]);
+        // After changing the save folder, the old file is not the one to replace.
+        assert_eq!(job.plan(&[0], Path::new("D:/new"))[0].extra, ["--fix"]);
 
         // A failed attempt keeps the file, and a retry uses the same link.
         job.result(id, false, false, "refused".into(), Some(PathBuf::new()));
         assert!(job.songs[0].file.is_some());
         job.start_retry(&[id.into(), "b".into()]);
-        let plan = job.plan(&[0, 1]);
+        let plan = job.plan(&[0, 1], folder);
         assert_eq!(plan[0], Batch { queries: vec!["b".into()], extra: Vec::new() });
         assert_eq!(plan[1].queries, [format!("L|{id}")]);
+    }
+
+    #[test]
+    fn a_lookup_that_works_on_retry_replaces_its_row() {
+        let failed = |id: &str| SongInfo { id: id.into(), title: id.into(), artists: String::new() };
+        let mut job = Job::default();
+        job.add_songs(vec![info("a"), failed("list"), info("b")]);
+        job.result("a", true, false, String::new(), None);
+        job.result("list", false, false, "no".into(), None);
+        job.result("b", false, false, "no".into(), None);
+
+        // Still failing: the row stays.
+        job.start_retry(&["list".into()]);
+        assert!(job.remove_resolved(&["list".into()], &[failed("list")]).is_empty());
+        job.result("list", false, false, "no".into(), None);
+
+        // Working: its songs take its place, including one already shown.
+        job.start_retry(&["list".into()]);
+        let listed = vec![info("b"), info("c")];
+        assert_eq!(job.remove_resolved(&["list".into()], &listed), [1]);
+        assert_eq!(job.add_songs(listed), [1, 2]);
+        assert_eq!(job.position("c"), Some(2));
+        assert_eq!(job.songs[1].state, State::Waiting);
+        assert_eq!(job.counts().total, 2);
+        assert!(job.retryable_ids().is_empty());
     }
 
     #[test]

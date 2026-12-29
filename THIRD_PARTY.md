@@ -10,12 +10,16 @@ texts are in the `licenses` folder next to `uiSpot.exe`.
 - uiSpot's own code is under the MIT License.
 - The download engine combines that code with GPL-licensed Python libraries, so
   the built engine as a whole is distributed under the GPL, version 3.
-- FFmpeg is a separate program under the GPL, version 3. The libraries built into
-  it are listed in `licenses/ffmpeg/README.txt`, and the build comes from
+- FFmpeg is a separate program under the GPL, version 3. It is built with the
+  libraries listed under "Libraries inside FFmpeg", some of them GPL. The build,
+  and its `README.txt` in `licenses/ffmpeg`, come from
   <https://www.gyan.dev/ffmpeg/builds/>.
 - uiSpot uses Slint under the GPL, version 3, so the built app is distributed
   under that license too.
-- The source of each component, at the version shipped, is linked below.
+- The source of each component is linked below, at the version shipped where one
+  is known. Where a library's version is not stated, and for x264 and x265, whose
+  exact commit is not available, the link is to the project. These are the projects' own
+  servers, not copies kept with uiSpot.
 
 ## Programs
 
@@ -25,6 +29,60 @@ texts are in the `licenses` folder next to `uiSpot.exe`.
 | Deno | 2.9.10 | MIT | <https://github.com/denoland/deno/tree/v2.9.10> |
 | Python | 3.13.12 | PSF-2.0 | <https://www.python.org/downloads/release/python-31312/> |
 | Inno Setup (installer) | 6 | Inno Setup License | <https://github.com/jrsoftware/issrc> |
+
+## Libraries inside FFmpeg
+
+As named by the build. Their own dependencies, which it does not name, are not
+listed.
+
+| Project | Version | License | Source |
+| --- | --- | --- | --- |
+| amf-headers | 1.5.3-1 | MIT | <https://github.com/GPUOpen-LibrariesAndSDKs/AMF/tree/v1.5.3> |
+| aom | v3.15.3-196-ge0425ecc02 | BSD-2-Clause | <https://aomedia.googlesource.com/aom/+/e0425ecc02> |
+| avisynth+ | v3.7.6-82-gb5ec8855 | GPL-2.0-or-later | <https://github.com/AviSynth/AviSynthPlus/tree/b5ec8855> |
+| bzlib | not stated | bzip2-1.0.6 | <https://sourceware.org/bzip2/> |
+| cairo | 1.18.6-9-g07adef44b | LGPL-2.1 or MPL-1.1 | <https://gitlab.freedesktop.org/cairo/cairo/-/tree/07adef44b> |
+| curl | curl-8_23_0-379-g9637d6b844 | curl | <https://github.com/curl/curl/tree/9637d6b844> |
+| ffnvcodec | n13.1.15.0-4-gf205307 | MIT | <https://github.com/FFmpeg/nv-codec-headers/tree/f205307> |
+| freetype | VER-2-15-0-30-gdbb00e52 | FTL or GPL-2.0 | <https://gitlab.freedesktop.org/freetype/freetype/-/tree/dbb00e52> |
+| fribidi | v1.0.18 | LGPL-2.1-or-later | <https://github.com/fribidi/fribidi/tree/v1.0.18> |
+| game-music-emu | 0.6.3-250-g8238afd | LGPL-2.1-or-later | <https://github.com/libgme/game-music-emu/tree/8238afd> |
+| gmp | not stated | LGPL-3.0 or GPL-2.0 | <https://gmplib.org/> |
+| gnutls | not stated | LGPL-2.1-or-later | <https://gitlab.com/gnutls/gnutls> |
+| gsm | 1.0.24-1 | TU-Berlin | <https://www.quut.com/gsm/> |
+| harfbuzz | 15.1.0-143-g7621b1cf | MIT | <https://github.com/harfbuzz/harfbuzz/tree/7621b1cf> |
+| iconv | not stated | LGPL-2.1-or-later | <https://www.gnu.org/software/libiconv/> |
+| lame | 4.0-1 | LGPL-2.0-or-later | <https://sourceforge.net/projects/lame/files/lame/> |
+| libass | 0.17.5-25-g21b5a54 | ISC | <https://github.com/libass/libass/tree/21b5a54> |
+| libfontconfig | not stated | MIT | <https://gitlab.freedesktop.org/fontconfig/fontconfig> |
+| libssh | 0.12.2-1 | LGPL-2.1 | <https://git.libssh.org/projects/libssh.git/tag/?h=libssh-0.12.2> |
+| libvo-amrwbenc | v0.1.3-7-g884dd24 | Apache-2.0 | <https://github.com/mstorsjo/vo-amrwbenc/tree/884dd24> |
+| libvpl | v2.17.0-2-g412c5cf | MIT | <https://github.com/intel/libvpl/tree/412c5cf> |
+| libwebp | v1.6.0-398-g7c382bd | BSD-3-Clause | <https://chromium.googlesource.com/webm/libwebp/+/7c382bd> |
+| libxml2 | not stated | MIT | <https://gitlab.gnome.org/GNOME/libxml2> |
+| lzma | not stated | 0BSD | <https://github.com/tukaani-project/xz> |
+| openal-soft | 255a0e2785 | LGPL-2.0-or-later | <https://github.com/kcat/openal-soft/tree/255a0e2785> |
+| opencore-amr | 0.1.6-1 | Apache-2.0 | <https://sourceforge.net/projects/opencore-amr/files/opencore-amr/> |
+| openjpeg2 | 2.5.4-2 | BSD-2-Clause | <https://github.com/uclouvain/openjpeg/tree/v2.5.4> |
+| openmpt | libopenmpt-0.2.6774-beta20-11233-g8ec17a9c | BSD-3-Clause | <https://github.com/OpenMPT/openmpt/tree/8ec17a9c> |
+| opus | v1.6.1-101-g0145a624 | BSD-3-Clause | <https://github.com/xiph/opus/tree/0145a624> |
+| rubberband | v4.0.0-2-ge4296ac | GPL-2.0-or-later | <https://github.com/breakfastquay/rubberband/tree/e4296ac> |
+| SDL | release-3.4.0-1837-gfda4ece27 | Zlib | <https://github.com/libsdl-org/SDL/tree/fda4ece27> |
+| speex | Speex-1.2.1-58-g09b569d | BSD-3-Clause | <https://github.com/xiph/speex/tree/09b569d> |
+| srt | v1.5.7-25-g80e0bc4 | MPL-2.0 | <https://github.com/Haivision/srt/tree/80e0bc4> |
+| theora | v1.2.0alpha1-224-g28fd5ec | BSD-3-Clause | <https://github.com/xiph/theora/tree/28fd5ec> |
+| vaapi | 2.11.0.pre1-281-gf052e984 | MIT | <https://github.com/intel/libva/tree/f052e984> |
+| vapoursynth | R82-2-gdfe97e09 | LGPL-2.1-or-later | <https://github.com/vapoursynth/vapoursynth/tree/dfe97e09> |
+| vidstab | v1.1.0-291-ge2445c4 | GPL-2.0-or-later | <https://github.com/georgmartius/vid.stab/tree/e2445c4> |
+| vmaf | v3.2.1-71-ga6ed0f1 | BSD-2-Clause-Patent | <https://github.com/Netflix/vmaf/tree/a6ed0f1> |
+| vorbis | v1.3.7-37-g1b75110b | BSD-3-Clause | <https://github.com/xiph/vorbis/tree/1b75110b> |
+| vpx | v1.17.0-100-ge019cffb8 | BSD-3-Clause | <https://chromium.googlesource.com/webm/libvpx/+/e019cffb8> |
+| x264 | 0.165.3223 | GPL-2.0-or-later | <https://code.videolan.org/videolan/x264> |
+| x265 | 4.3-107-g0aa41217 | GPL-2.0-or-later | <https://bitbucket.org/multicoreware/x265_git> |
+| xvidcore | 1.3.7-5 | GPL-2.0-or-later | <https://labs.xvid.com/source/> |
+| zeromq | 4.3.5-5 | MPL-2.0 | <https://github.com/zeromq/libzmq/tree/v4.3.5> |
+| zimg | release-3.0.6-253-g67e0603 | WTFPL | <https://github.com/sekrit-twc/zimg/tree/67e0603> |
+| zlib | not stated | Zlib | <https://github.com/madler/zlib> |
 
 ## Python packages (download engine)
 

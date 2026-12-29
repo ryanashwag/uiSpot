@@ -4,9 +4,14 @@ mod engine;
 mod fix;
 mod job;
 mod playlists;
+mod system;
 mod zoom;
 
 use std::cell::RefCell;
+use std::fs::{File, OpenOptions};
+use std::io::Read;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
@@ -15,6 +20,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use slint::winit_030::WinitWindowAccessor;
 use slint::{ModelRc, VecModel};
 
 use engine::{Control, Run};
@@ -29,6 +35,8 @@ const QUALITIES: [&str; 3] = ["128k", "96k", "auto"];
 /// Presets in engine/engine.py, in the order of the list in ui/app.slint.
 const NAMES: [&str; 5] =
     ["artist-title", "title-artist", "title", "artist-folder", "artist-album-folder"];
+/// Where installers are published, for copies without their own update folder.
+const RELEASES: &str = "https://github.com/ryanashwag/uiSpot/releases/latest";
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -53,10 +61,35 @@ fn this_build() -> u64 {
 #[derive(Deserialize)]
 struct Latest {
     build: u64,
+    /// Of uiSpot-Setup.exe, as written by scripts/build.ps1.
+    #[serde(default)]
+    sha256: String,
+}
+
+/// What the Install update button was offered for. Only exactly this is run.
+#[derive(Clone, PartialEq, Debug)]
+struct Offer {
+    path: PathBuf,
+    build: u64,
+    sha256: String,
+}
+
+/// A checked installer. The open file keeps anything from changing it until it
+/// has been started.
+#[derive(Debug)]
+struct Installer {
+    offer: Offer,
+    _held: File,
 }
 
 /// Returns the installer to run, or None if this is already the newest build.
-fn find_update(from: &Path) -> Result<Option<PathBuf>, String> {
+fn find_update(from: &Path) -> Result<Option<Installer>, String> {
+    if !system::on_this_computer(from) {
+        return Err(format!(
+            "The update folder must be a full path on this computer, not {}",
+            from.display()
+        ));
+    }
     let manifest = std::fs::read_to_string(from.join("latest.json"))
         .map_err(|_| format!("No build found in {}", from.display()))?;
     let latest: Latest = serde_json::from_str(manifest.trim_start_matches('\u{feff}'))
@@ -64,30 +97,81 @@ fn find_update(from: &Path) -> Result<Option<PathBuf>, String> {
     if latest.build <= this_build() {
         return Ok(None);
     }
-    let setup = from.join("uiSpot-Setup.exe");
-    if !setup.is_file() {
-        return Err(format!("{} is missing", setup.display()));
+    let path = from.join("uiSpot-Setup.exe");
+    let mut file = OpenOptions::new()
+        .read(true)
+        // Others may read, but not write or delete.
+        .share_mode(1)
+        .open(&path)
+        .map_err(|_| format!("{} is missing or in use", path.display()))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let Some(sha256) =
+        system::sha256(&bytes).filter(|sum| sum.eq_ignore_ascii_case(&latest.sha256))
+    else {
+        return Err("uiSpot-Setup.exe does not match latest.json. Build it again.".into());
+    };
+    Ok(Some(Installer { offer: Offer { path, build: latest.build, sha256 }, _held: file }))
+}
+
+/// Where settings and playlists are kept. A debug build can be pointed elsewhere
+/// with UISPOT_DATA, to try things out without touching the real ones.
+fn data_dir() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        if let Some(dir) = std::env::var_os("UISPOT_DATA") {
+            return Some(dir.into());
+        }
     }
-    Ok(Some(setup))
+    Some(dirs::config_dir()?.join("uiSpot"))
 }
 
 fn settings_file() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("uiSpot").join("settings.json"))
+    Some(data_dir()?.join("settings.json"))
 }
 
-fn load_settings() -> Settings {
-    settings_file()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// A missing file means nothing is set yet. A damaged one is set aside, so that
+/// the next change does not overwrite what it held.
+fn read_settings(file: &Path) -> Result<Settings, String> {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(e) => return Err(format!("Could not read your settings: {e}")),
+    };
+    // Some editors start a file with a byte order mark.
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    serde_json::from_slice(text).map_err(|e| {
+        let aside = file.with_extension("damaged.json");
+        match std::fs::rename(file, &aside) {
+            Ok(()) => format!(
+                "Your settings could not be read ({e}). The file was renamed to {}.",
+                aside.display()
+            ),
+            Err(why) => format!("Your settings could not be read ({e}) or set aside: {why}"),
+        }
+    })
+}
+
+fn write_settings(file: &Path, settings: &Settings) -> std::io::Result<()> {
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Write aside and rename, so a crash leaves no half file.
+    let part = file.with_extension("json.part");
+    std::fs::write(&part, serde_json::to_string_pretty(settings)?)?;
+    std::fs::rename(part, file)
+}
+
+fn load_settings() -> Result<Settings, String> {
+    settings_file().map_or_else(|| Ok(Settings::default()), |file| read_settings(&file))
 }
 
 fn save_settings(settings: &Settings) -> std::io::Result<()> {
-    let Some(path) = settings_file() else { return Ok(()) };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, serde_json::to_string_pretty(settings)?)
+    settings_file().map_or(Ok(()), |file| write_settings(&file, settings))
+}
+
+/// The folder the Update button installs from, in a build of one's own.
+fn update_folder(settings: Settings) -> Option<PathBuf> {
+    settings.update_from.filter(|p| !p.as_os_str().is_empty())
 }
 
 /// Where a remembered choice is in its list; the first entry if unknown.
@@ -116,16 +200,19 @@ fn engine_options(format: &str, quality: &str, name: &str, lyrics: bool, overwri
 
 /// Changes the settings file, showing a failure on both screens.
 fn remember(ui: &AppWindow, change: impl FnOnce(&mut Settings)) {
-    let mut settings = load_settings();
-    change(&mut settings);
-    match save_settings(&settings) {
+    let saved = load_settings().and_then(|mut settings| {
+        change(&mut settings);
+        save_settings(&settings).map_err(|e| format!("Could not remember this setting: {e}"))
+    });
+    match saved {
         Ok(()) => ui.set_settings_error("".into()),
-        Err(e) => {
-            let message = format!("Could not remember this setting: {e}");
-            ui.set_detail(message.as_str().into());
-            ui.set_settings_error(message.into());
-        }
+        Err(message) => show_settings_error(ui, message),
     }
+}
+
+fn show_settings_error(ui: &AppWindow, message: String) {
+    ui.set_detail(message.as_str().into());
+    ui.set_settings_error(message.into());
 }
 
 fn default_folder() -> PathBuf {
@@ -133,6 +220,20 @@ fn default_folder() -> PathBuf {
         .or_else(|| dirs::home_dir().map(|h| h.join("Music")))
         .unwrap_or_else(|| PathBuf::from("."))
         .join("uiSpot")
+}
+
+/// Shows the Install update button. Nothing runs until it is pressed.
+fn offer(ui: &AppWindow, offered: &RefCell<Option<Offer>>, found: Offer, status: &str) {
+    let (path, build) = (found.path.display(), found.build);
+    ui.set_status(status.into());
+    ui.set_detail(format!("Install update runs {path} (build {build}) and reopens uiSpot.").into());
+    ui.set_update_ready(true);
+    *offered.borrow_mut() = Some(found);
+}
+
+fn update_failed(ui: &AppWindow, why: String) {
+    ui.set_status("Update failed".into());
+    ui.set_detail(why.into());
 }
 
 /// A long path with the middle left out, so the drive and the last folders show.
@@ -172,6 +273,22 @@ fn app_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// The engine to run. The installer gives each build's engine a folder of its
+/// own (installer/uispot.iss), so that an update never writes into the one in
+/// use. A development build has the plain engine\ folder.
+fn engine_exe() -> PathBuf {
+    engine_in(&app_dir(), this_build())
+}
+
+fn engine_in(dir: &Path, build: u64) -> PathBuf {
+    let own = dir.join(format!("engine-{build}")).join("engine.exe");
+    if own.is_file() {
+        own
+    } else {
+        dir.join("engine").join("engine.exe")
+    }
+}
+
 /// The list and the one job that may be running over it.
 struct App {
     folder: RefCell<PathBuf>,
@@ -192,10 +309,12 @@ impl App {
         ui.set_busy(true);
         ui.set_cancelling(false);
         ui.set_has_retryable(false);
+        ui.set_update_ready(false);
         ui.set_progress(0.0);
         ui.set_summary("".into());
         ui.set_status("Starting…".into());
         ui.set_detail("".into());
+        self.job.lock().unwrap().folder = self.folder.borrow().clone();
         let run = Run {
             ui: ui.as_weak(),
             job: self.job.clone(),
@@ -214,7 +333,7 @@ impl App {
                 ui.get_lyrics(),
                 ui.get_overwrite() && !self.job.lock().unwrap().add_only,
             ),
-            engine: app_dir().join("engine").join("engine.exe"),
+            engine: engine_exe(),
         };
         *self.worker.borrow_mut() = Some(thread::spawn(move || run.start()));
     }
@@ -227,7 +346,8 @@ impl App {
         let (batches, songs): (_, Vec<_>) = {
             let mut job = self.job.lock().unwrap();
             let rows: Vec<usize> = job.start_retry(&ids).into_iter().map(|(i, _)| i).collect();
-            (job.plan(&rows), rows.iter().map(|&i| (i, job.songs[i].clone())).collect())
+            let batches = job.plan(&rows, &self.folder.borrow());
+            (batches, rows.iter().map(|&i| (i, job.songs[i].clone())).collect())
         };
         if songs.is_empty() {
             return;
@@ -254,7 +374,7 @@ impl App {
         ui.set_show_settings(false);
         ui.set_show_fix(true);
         *self.fixing.borrow_mut() = id.clone();
-        self.search.start(ui, app_dir().join("engine").join("engine.exe"), id);
+        self.search.start(ui, engine_exe(), id);
     }
 
     fn close_fix(&self, ui: &AppWindow) {
@@ -275,7 +395,7 @@ impl App {
         let (batches, songs) = {
             let mut job = self.job.lock().unwrap();
             let Some(i) = job.start_fix(&self.fixing.borrow(), link) else { return };
-            (job.plan(&[i]), vec![(i, job.songs[i].clone())])
+            (job.plan(&[i], &self.folder.borrow()), vec![(i, job.songs[i].clone())])
         };
         engine::update_rows(ui, songs);
         self.start(ui, batches);
@@ -306,10 +426,16 @@ thread_local! {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    if !system::only_instance() {
+        return Ok(());
+    }
     let ui = AppWindow::new()?;
-    let settings = load_settings();
+    let settings = load_settings().unwrap_or_else(|why| {
+        show_settings_error(&ui, why);
+        Settings::default()
+    });
     let app = Rc::new(App {
-        folder: RefCell::new(settings.folder.unwrap_or_else(default_folder)),
+        folder: RefCell::new(settings.folder.clone().unwrap_or_else(default_folder)),
         staging: RefCell::default(),
         job: Arc::default(),
         control: RefCell::default(),
@@ -323,8 +449,9 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_name_index(index_of(&NAMES, settings.name.as_deref()) as i32);
     ui.set_lyrics(settings.lyrics);
     ui.set_overwrite(settings.overwrite);
-    ui.set_songs(ModelRc::new(VecModel::<SongRow>::default()));
     let scale = settings.scale.unwrap_or(100);
+    ui.set_local_updates(update_folder(settings).is_some());
+    ui.set_songs(ModelRc::new(VecModel::<SongRow>::default()));
     ui.set_scale_index(zoom::index_of(scale) as i32);
     let size = zoom::Zoom::start(&ui, zoom::percent(zoom::index_of(scale) as i32));
 
@@ -441,15 +568,16 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_choose_folder({
         let (weak, app) = (ui.as_weak(), app.clone());
         move || {
+            let Some(ui) = weak.upgrade() else { return };
             let current = app.folder.borrow().clone();
-            let Some(picked) = rfd::FileDialog::new().set_directory(&current).pick_folder() else {
-                return;
-            };
+            // Owned by the window, which then cannot be used behind the dialog.
+            let dialog = ui.window().with_winit_window(|window| {
+                rfd::FileDialog::new().set_directory(&current).set_parent(window)
+            });
+            let Some(picked) = dialog.and_then(rfd::FileDialog::pick_folder) else { return };
             *app.folder.borrow_mut() = picked.clone();
-            if let Some(ui) = weak.upgrade() {
-                show_folder(&ui, &picked);
-                remember(&ui, |settings| settings.folder = Some(picked));
-            }
+            show_folder(&ui, &picked);
+            remember(&ui, |settings| settings.folder = Some(picked));
         }
     });
 
@@ -458,46 +586,75 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             let folder = app.folder.borrow().clone();
             if std::fs::create_dir_all(&folder).is_ok() {
-                let _ = Command::new("explorer").arg(folder).spawn();
+                // Quoted by hand: Explorer splits an unquoted path at a comma.
+                let quoted = format!("\"{}\"", folder.display());
+                let _ = Command::new("explorer").raw_arg(quoted).spawn();
             }
         }
     });
 
+    let offered = Rc::<RefCell<Option<Offer>>>::default();
     ui.on_update({
+        let (weak, offered) = (ui.as_weak(), offered.clone());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_busy() {
+                return;
+            }
+            ui.set_detail("".into());
+            ui.set_update_ready(false);
+            let Some(from) = load_settings().ok().and_then(update_folder) else {
+                if fix::open_url(RELEASES).is_ok() {
+                    let version = env!("CARGO_PKG_VERSION");
+                    ui.set_status(
+                        format!("Opened the download page in your browser. You have {version}.")
+                            .into(),
+                    );
+                } else {
+                    ui.set_status("Could not open your browser".into());
+                    ui.set_detail(format!("New versions are at {RELEASES}").into());
+                }
+                return;
+            };
+            match find_update(&from) {
+                Ok(Some(setup)) => offer(&ui, &offered, setup.offer, "A newer build is ready"),
+                Ok(None) => ui.set_status("You have the newest version".into()),
+                Err(why) => update_failed(&ui, why),
+            }
+        }
+    });
+
+    ui.on_install_update({
         let weak = ui.as_weak();
         move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_busy() {
                 return;
             }
-            let Some(from) = load_settings().update_from else {
-                ui.set_status("Update failed".into());
-                ui.set_detail(
-                    "Get new versions from github.com/ryanashwag/uiSpot/releases".into(),
-                );
-                return;
-            };
+            ui.set_update_ready(false);
             ui.set_detail("".into());
-            let started = find_update(&from).and_then(|setup| {
-                let Some(setup) = setup else { return Ok(false) };
-                Command::new(setup)
-                    .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/UPDATE=1"])
-                    .spawn()
-                    .map(|_| true)
-                    .map_err(|e| format!("Could not start the installer: {e}"))
-            });
+            let Some(agreed) = offered.take() else { return };
+            let Some(from) = load_settings().ok().and_then(update_folder) else { return };
+            // Checked again, and still held open while it is started.
+            let setup = match find_update(&from) {
+                Ok(Some(setup)) => setup,
+                Ok(None) => return ui.set_status("You have the newest version".into()),
+                Err(why) => return update_failed(&ui, why),
+            };
+            if setup.offer != agreed {
+                return offer(&ui, &offered, setup.offer, "The build changed. Install this one?");
+            }
+            let started = Command::new(&setup.offer.path)
+                .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/UPDATE=1"])
+                .spawn();
             match started {
                 // Quit so the installer can replace our files; it reopens the app.
-                Ok(true) => {
+                Ok(_) => {
                     if let Some(leave) = UPDATE_STARTED.with(|done| done.borrow().clone()) {
                         leave();
                     }
                 }
-                Ok(false) => ui.set_status("You have the newest version".into()),
-                Err(e) => {
-                    ui.set_status("Update failed".into());
-                    ui.set_detail(e.into());
-                }
+                Err(e) => update_failed(&ui, format!("Could not start the installer: {e}")),
             }
         }
     });
@@ -543,6 +700,83 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"folder":"C:\\m","update_from":null}"#).unwrap();
         assert!(old.folder.is_some() && old.format.is_none() && old.quality.is_none());
         assert!(!old.lyrics && !old.overwrite);
+    }
+
+    #[test]
+    fn settings_survive_editing_by_hand() {
+        let dir = std::env::temp_dir().join(format!("uispot-settings-{}", std::process::id()));
+        let file = dir.join("settings.json");
+        assert!(read_settings(&file).unwrap().folder.is_none());
+
+        let settings = Settings { scale: Some(150), ..Default::default() };
+        write_settings(&file, &settings).unwrap();
+        write_settings(&file, &settings).unwrap();
+        assert_eq!(read_settings(&file).unwrap().scale, Some(150));
+
+        std::fs::write(&file, "\u{feff}{\"update_from\":\"C:\\\\dist\"}").unwrap();
+        assert_eq!(read_settings(&file).ok().and_then(update_folder), Some(r"C:\dist".into()));
+
+        // Single backslashes are not JSON: keep the file rather than lose it.
+        std::fs::write(&file, r#"{"update_from":"C:\dist"}"#).unwrap();
+        assert!(read_settings(&file).is_err());
+        assert!(dir.join("settings.damaged.json").exists() && !file.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn installs_only_a_build_that_matches() {
+        let dir = std::env::temp_dir().join(format!("uispot-update-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = |build: u64, sum: &str| {
+            let text = format!(r#"{{"build": {build}, "sha256": "{sum}"}}"#);
+            std::fs::write(dir.join("latest.json"), text).unwrap();
+        };
+        assert!(find_update(&dir).is_err(), "no latest.json");
+        std::fs::write(dir.join("uiSpot-Setup.exe"), b"abc").unwrap();
+        let sum = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+
+        manifest(0, sum);
+        assert!(find_update(&dir).unwrap().is_none(), "not newer");
+        manifest(1, "");
+        assert!(find_update(&dir).is_err(), "no checksum");
+        manifest(1, sum);
+        let setup = find_update(&dir).unwrap().unwrap();
+        assert!(std::fs::write(&setup.offer.path, b"other").is_err(), "held while checked");
+        drop(setup);
+        std::fs::write(dir.join("uiSpot-Setup.exe"), b"other").unwrap();
+        assert!(find_update(&dir).is_err(), "changed");
+        assert!(find_update(Path::new("dist")).is_err(), "relative");
+
+        // A held installer can still be started.
+        std::fs::copy(std::env::var_os("ComSpec").unwrap(), dir.join("uiSpot-Setup.exe")).unwrap();
+        let bytes = std::fs::read(dir.join("uiSpot-Setup.exe")).unwrap();
+        manifest(1, &system::sha256(&bytes).unwrap());
+        let setup = find_update(&dir).unwrap().unwrap();
+        let agreed = setup.offer.clone();
+        assert!(Command::new(&agreed.path).args(["/c", "exit 0"]).status().unwrap().success());
+        drop(setup);
+
+        // The offer no longer holds once the build or its contents change.
+        let found = |dir: &Path| find_update(dir).unwrap().unwrap().offer;
+        assert_eq!(found(&dir), agreed);
+        manifest(2, &agreed.sha256);
+        assert_ne!(found(&dir), agreed, "another build");
+        std::fs::write(dir.join("uiSpot-Setup.exe"), b"abc").unwrap();
+        manifest(1, sum);
+        assert_ne!(found(&dir), agreed, "other contents");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn each_build_uses_its_own_engine() {
+        let dir = std::env::temp_dir().join(format!("uispot-engine-{}", std::process::id()));
+        let plain = dir.join("engine").join("engine.exe");
+        assert_eq!(engine_in(&dir, 7), plain);
+        std::fs::create_dir_all(dir.join("engine-7")).unwrap();
+        std::fs::write(dir.join("engine-7").join("engine.exe"), "").unwrap();
+        assert_eq!(engine_in(&dir, 7), dir.join("engine-7").join("engine.exe"));
+        assert_eq!(engine_in(&dir, 8), plain);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -42,13 +42,26 @@ impl Zoom {
     pub fn start(ui: &AppWindow, percent: u32) -> Self {
         let zoom = Zoom(Rc::new(Cell::new(1.0)));
         ui.window().on_winit_window_event({
-            let zoom = zoom.clone();
+            let (weak, zoom) = (ui.as_weak(), zoom.clone());
             move |window, event| match event {
                 // Moved to a screen with another scale.
                 WinitEvent::ScaleFactorChanged { scale_factor, .. } => {
                     let total = *scale_factor as f32 * zoom.0.get();
                     let _ = window.dispatch_event_with_result(WindowEvent::ScaleFactorChanged {
                         scale_factor: total,
+                    });
+                    // The smallest size is kept in screen pixels, which have just
+                    // changed. Set again once Windows has finished the move.
+                    let weak = weak.clone();
+                    slint::Timer::single_shot(Duration::ZERO, move || {
+                        let Some(ui) = weak.upgrade() else { return };
+                        ui.window().with_winit_window(|winit| {
+                            let total = ui.window().scale_factor();
+                            winit.set_min_inner_size(Some(PhysicalSize::new(
+                                ui.get_fit_width() * total,
+                                ui.get_fit_height() * total,
+                            )));
+                        });
                     });
                     EventResult::PreventDefault
                 }

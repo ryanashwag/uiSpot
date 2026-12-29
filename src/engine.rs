@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,29 +12,60 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use slint::{Image, Model, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
 use crate::job::{parse_line, Batch, Event, Job, Outcome, Song, State};
+use crate::system::ProcessTree;
 use crate::{AppWindow, SongRow};
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Twice the size a cover is drawn at, for high-DPI screens.
 const THUMB: u32 = 104;
 
-/// Shared between the window (Cancel, close) and the running job.
+/// The one engine that may be running for a task, shared with whatever can stop
+/// it: Cancel, closing the window, a time limit.
 #[derive(Default)]
 pub struct Control {
-    pub(crate) pid: Option<u32>,
-    pub(crate) cancelled: bool,
+    tree: Option<ProcessTree>,
+    cancelled: bool,
 }
 
 impl Control {
-    /// Stops the engine, including ffmpeg and deno. Also covers a not-yet-spawned engine.
+    /// Starts the engine so that it can be stopped along with ffmpeg and deno.
+    pub fn spawn(&mut self, command: &mut Command) -> std::io::Result<Child> {
+        let tree = ProcessTree::new()?;
+        let mut child = command.spawn()?;
+        // The engine takes seconds to start anything of its own, so none of its
+        // children can be missed by adding it only now.
+        if let Err(e) = tree.add(&child) {
+            // An engine that has already ended has nothing left to stop.
+            if child.try_wait()?.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+        self.tree = Some(tree);
+        Ok(child)
+    }
+
+    /// Stops the engine, without refusing a later start.
+    pub fn kill(&self) {
+        if let Some(tree) = &self.tree {
+            tree.kill();
+        }
+    }
+
+    /// Stops the engine. Also covers a not-yet-spawned one.
     pub fn cancel(&mut self) {
         self.cancelled = true;
-        if let Some(id) = self.pid {
-            let _ = Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &id.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-        }
+        self.kill();
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    /// The engine has ended: anything it left running goes with it.
+    pub fn ended(&mut self) {
+        self.tree = None;
     }
 }
 
@@ -225,14 +256,11 @@ impl Run {
         let mut child = {
             // Held across the spawn so Cancel cannot slip in between.
             let mut control = self.control.lock().unwrap();
-            if control.cancelled {
+            if control.cancelled() {
                 return Outcome::Cancelled;
             }
-            match command.spawn() {
-                Ok(child) => {
-                    control.pid = Some(child.id());
-                    child
-                }
+            match control.spawn(&mut command) {
+                Ok(child) => child,
                 Err(e) => {
                     return Outcome::Failed(format!("Could not start the download engine: {e}"))
                 }
@@ -265,6 +293,16 @@ impl Run {
                 }),
                 Event::Songs { songs } => {
                     let mut job = self.job.lock().unwrap();
+                    let gone = job.remove_resolved(&batch.queries, &songs);
+                    if !gone.is_empty() {
+                        self.post(move |ui| {
+                            model(&ui, |model| {
+                                for i in gone {
+                                    model.remove(i);
+                                }
+                            })
+                        });
+                    }
                     let changed = job.add_songs(songs);
                     self.show(&job, &changed);
                 }
@@ -313,8 +351,8 @@ impl Run {
         let _ = child.wait();
         let cancelled = {
             let mut control = self.control.lock().unwrap();
-            control.pid = None;
-            control.cancelled
+            control.ended();
+            control.cancelled()
         };
         let tail = tail.join().unwrap_or_default();
         outcome.unwrap_or_else(|| {
@@ -324,5 +362,49 @@ impl Run {
                 Outcome::Failed(format!("The download engine stopped unexpectedly.\n{tail}"))
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::time::Instant;
+
+    use super::*;
+
+    /// cmd starts ping, which shares its output: reading ends only when both do.
+    fn start(control: &mut Control) -> Child {
+        let mut command = Command::new("cmd");
+        command
+            .args(["/c", "ping -n 60 127.0.0.1"])
+            .stdout(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        let child = control.spawn(&mut command).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        child
+    }
+
+    fn ends_soon(mut child: Child) {
+        let started = Instant::now();
+        child.stdout.take().unwrap().read_to_end(&mut Vec::new()).unwrap();
+        child.wait().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20), "something was left running");
+    }
+
+    #[test]
+    fn cancel_ends_the_whole_tree() {
+        let mut control = Control::default();
+        let child = start(&mut control);
+        control.cancel();
+        assert!(control.cancelled());
+        ends_soon(child);
+    }
+
+    #[test]
+    fn dropping_the_control_ends_the_whole_tree() {
+        let mut control = Control::default();
+        let child = start(&mut control);
+        drop(control);
+        ends_soon(child);
     }
 }

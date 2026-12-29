@@ -24,6 +24,9 @@ if (-not (Test-Path $python)) {
 }
 & $python -m pip install -q -r (Join-Path $root 'engine\requirements.txt'); Assert-Ok 'pip install'
 
+# Start from an empty folder, so nothing left from an earlier build is shipped.
+if (Test-Path $app) { Remove-Item $app -Recurse -Force }
+
 # Bundled tools
 New-Item -ItemType Directory -Force $vendor, "$app\tools" | Out-Null
 $ffmpegZip = Join-Path $vendor 'ffmpeg.zip'
@@ -51,6 +54,8 @@ Expand-One $denoZip 'deno.exe' "$app\tools"
     --collect-all spotdl --collect-all yt_dlp --collect-all yt_dlp_ejs --collect-all ytmusicapi `
     --collect-all pykakasi --collect-all spotapi --collect-all SpotipyFree `
     --collect-all tls_client --collect-all curl_cffi `
+    --exclude-module pymongo --exclude-module redis --exclude-module fastapi `
+    --exclude-module uvicorn --exclude-module spotdl.console `
     (Join-Path $root 'engine\engine.py')
 Assert-Ok 'PyInstaller'
 
@@ -82,9 +87,11 @@ Copy-Item (Join-Path $root 'target\release\uispot.exe') (Join-Path $app 'uiSpot.
 $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") |
     Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $iscc) { throw 'Inno Setup 6 is not installed' }
-& $iscc /Qp (Join-Path $root 'installer\uispot.iss'); Assert-Ok 'Inno Setup'
+& $iscc /Qp "/DBuild=$env:UISPOT_BUILD" (Join-Path $root 'installer\uispot.iss'); Assert-Ok 'Inno Setup'
 
-# Written last, so the app never sees a half-built setup file.
-Set-Content $latest "{`"build`": $env:UISPOT_BUILD}" -Encoding ascii
+# Written last, so the app never sees a half-built setup file. The app runs the
+# installer only if it matches this checksum.
+$sum = (Get-FileHash (Join-Path $root 'dist\uiSpot-Setup.exe') -Algorithm SHA256).Hash.ToLower()
+Set-Content $latest "{`"build`": $env:UISPOT_BUILD, `"sha256`": `"$sum`"}" -Encoding ascii
 
 Get-Item (Join-Path $root 'dist\uiSpot-Setup.exe') | Select-Object FullName, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}

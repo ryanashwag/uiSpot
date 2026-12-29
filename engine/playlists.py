@@ -10,16 +10,11 @@ from pathlib import Path
 
 def list_playlist(engine, url: str, out_dir: str, fmt: str, preset: str) -> int:
     """`engine` is the running engine.py module."""
+    engine.start_spotdl()
+
     from spotdl.types.album import Album
     from spotdl.types.playlist import Playlist
-    from spotdl.utils.config import DOWNLOADER_OPTIONS, SPOTIFY_OPTIONS
-    from spotdl.utils.spotify import SpotifyClient
-
-    SpotifyClient.init(**SPOTIFY_OPTIONS)
-    try:
-        engine.speed_up_lookups()
-    except Exception as exc:  # lookups still work, only slowly
-        print(f"Could not speed up lookups: {exc}", file=sys.stderr)
+    from spotdl.utils.config import DOWNLOADER_OPTIONS
 
     found = {}  # the list's own name, picture and full address
 
