@@ -25,6 +25,9 @@ FREEDESKTOP = "https://gitlab.freedesktop.org/"
 SOURCEFORGE = "https://sourceforge.net/projects/"
 WEBM = "https://chromium.googlesource.com/webm/"
 
+# Commits of x264 by version, as written in ffmpeg.exe itself.
+X264 = {"0.165.3223": "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee"}
+
 # The libraries built into the static FFmpeg, by the name its README.txt gives
 # them: (license, source). In a link, {commit} and {release} are filled in from
 # the version the README states.
@@ -62,10 +65,9 @@ FFMPEG_VERSIONED = {
     "vmaf": ("BSD-2-Clause-Patent", GITHUB + "Netflix/vmaf/tree/{commit}"),
     "vorbis": ("BSD-3-Clause", XIPH + "vorbis/tree/{commit}"),
     "vpx": ("BSD-3-Clause", WEBM + "libvpx/+/{commit}"),
-    # Its version counts revisions and names no commit.
-    "x264": ("GPL-2.0-or-later", "https://code.videolan.org/videolan/x264"),
-    # The commit its version names was not found on any public server.
-    "x265": ("GPL-2.0-or-later", "https://bitbucket.org/multicoreware/x265_git"),
+    # Its version counts revisions; see X264.
+    "x264": ("GPL-2.0-or-later", "https://code.videolan.org/videolan/x264/-/tree/{commit}"),
+    "x265": ("GPL-2.0-or-later", GITHUB + "Multicorewareinc/x265/tree/{commit}"),
     "xvidcore": ("GPL-2.0-or-later", "https://labs.xvid.com/source/"),
     "zeromq": ("MPL-2.0", GITHUB + "zeromq/libzmq/tree/v{release}"),
     "zimg": ("WTFPL", GITHUB + "sekrit-twc/zimg/tree/{commit}"),
@@ -179,6 +181,10 @@ def ffmpeg_libraries(readme):
         license_name, link = FFMPEG_VERSIONED[name]
         version = version.strip()
         commit = re.search(r"-g([0-9a-f]{7,})$", version)
+        if name == "x264":
+            if version not in X264:
+                sys.exit(f"Add the commit of x264 {version} to X264 in scripts/notices.py")
+            commit = (None, X264[version])
         link = link.format(commit=commit[1] if commit else version,
                            release=re.sub(r"-\d+$", "", version))
         rows.append((name, version, license_name, link))
@@ -246,9 +252,8 @@ texts are in the `licenses` folder next to `uiSpot.exe`.
 - The installer carries Microsoft's WebView2 setup program, under Microsoft's
   license terms, and runs it only where WebView2 is missing.
 - The source of each component is linked below, at the version shipped where one
-  is known. Where a library's version is not stated, and for x264 and x265, whose
-  exact commit is not available, the link is to the project. These are the projects' own
-  servers, not copies kept with uiSpot.
+  is known. Where a library's version is not stated, the link is to the project.
+  These are the projects' own servers, not copies kept with uiSpot.
 
 ## Programs
 

@@ -148,6 +148,7 @@ progress::-webkit-progress-value { background: var(--accent); transition: width 
 .bar { position: absolute; left: 0; bottom: 0; height: 5px; background: var(--accent); transition: width .2s; }
 .actions {
   font-size: 13px;
+  color: var(--text);
   position: absolute;
   inset: auto 0 0;
   display: flex;
