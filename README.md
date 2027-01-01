@@ -4,6 +4,19 @@ Download songs, albums and playlists from Spotify links. uiSpot is a small Windo
 
 ![Pasting six Spotify links into uiSpot and pressing Download: each song appears with its cover and is saved](docs/download.gif)
 
+- **Spotify downloader for Windows** 10 and 11, free and open source
+- **Spotify to MP3**, M4A, FLAC, OPUS, OGG or WAV, with audio from YouTube
+- **Spotify playlist downloader** for public and private playlists
+- **Spotify album and artist downloader:** get one album, or everything by an artist
+- **Download Spotify Liked Songs** by importing an Exportify CSV or ZIP file
+- **Batch downloads:** paste many Spotify links at once and let the queue work through them
+- **Download the song playing now** in the Spotify app on your PC
+- **Music search:** find a song by name, with no link needed
+- **spotDL GUI:** a desktop app for spotDL, with no command line, Python or FFmpeg to set up
+- **Cover art, tags and lyrics** saved with your music
+- **No Spotify Premium, account or login** needed in uiSpot
+- **Offline music:** songs are normal audio files that play in any music player
+
 ## Install
 
 Download **uiSpot-Setup.exe** from the [latest release](https://github.com/ryanashwag/uiSpot/releases/latest) and run it. You need 64-bit Windows 10 or 11.
